@@ -91,6 +91,12 @@ check(PAN("POST", "/admin/api/command", {"type": "restart", "devices": [did]}, j
 # --- команди
 code, r = PAN("POST", "/admin/api/command", {"type": "set", "args": {"key": "telegram_token", "value": "x"}, "devices": [did]}, headers=CS, jar=jar)
 check(code == 400, "токен Telegram віддалено міняти не можна")
+code, r = PAN("POST", "/admin/api/command", {"type": "set", "args": {"key": "telegram_chat_id", "value": "-1001234567890"}, "devices": [did]}, headers=CS, jar=jar)
+check(code == 200, "chat id можна змінити віддалено")
+code, r = PAN("POST", "/admin/api/command", {"type": "set", "args": {"key": "telegram_chat_id", "value": "abc"}, "devices": [did]}, headers=CS, jar=jar)
+check(code != 200, "chat id з літерами відхиляється")
+code, r = PAN("POST", "/admin/api/command", {"type": "set", "args": {"key": "telegram_group_id", "value": ""}, "devices": [did]}, headers=CS, jar=jar)
+check(code == 200, "порожній group id дозволений")
 code, r = PAN("POST", "/admin/api/command", {"type": "set", "args": {"key": "wifi_password", "value": "x"}, "devices": [did]}, headers=CS, jar=jar)
 check(code == 400, "Wi-Fi віддалено міняти не можна")
 code, r = PAN("POST", "/admin/api/command", {"type": "set", "args": {"key": "schedule_image", "value": "evil"}, "devices": [did]}, headers=CS, jar=jar)

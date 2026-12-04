@@ -20,6 +20,10 @@ table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:6px 8px;
 th{color:var(--mut);font-weight:600;font-size:12px}.tw{overflow-x:auto}
 .dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:6px;background:var(--bad)}.dot.on{background:var(--ok)}
 .mut{color:var(--mut)}.msg{min-height:20px;margin-top:6px}.err{color:var(--bad)}.ok{color:var(--ok)}
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.55);display:flex;align-items:flex-start;justify-content:center;padding:20px;overflow:auto;z-index:10}
+.modal[hidden]{display:none}.mbox{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;width:100%;max-width:560px}
+.mbox label{display:block;margin:10px 0 3px;font-weight:600}.mbox select,.mbox input{width:100%}.mbox .note{color:var(--mut);font-size:12px;margin-top:2px}
+.mbox h3{margin:14px 0 0;font-size:13px;color:var(--mut);text-transform:uppercase}
 #login{max-width:340px;margin:60px auto}#login input{width:100%;margin-bottom:8px}
 </style>
 </head>
@@ -81,6 +85,16 @@ th{color:var(--mut);font-weight:600;font-size:12px}.tw{overflow-x:auto}
   </div>
 </div>
 
+<div id="cfgm" class="modal" hidden>
+  <div class="mbox">
+    <h2 id="cfgt">Налаштування плати</h2>
+    <div id="cfgf"></div>
+    <div class="row" style="margin-top:14px"><button id="cfgsave">Зберегти</button><button class="sec" id="cfgcancel">Скасувати</button></div>
+    <div id="cfgmsg" class="msg"></div>
+    <div class="mut" style="font-size:12px">Зміни дійдуть до плати при наступному зв’язку (до 10 хв). Токен бота, паролі та Wi-Fi віддалено не змінюються: лише на самій платі.</div>
+  </div>
+</div>
+
 <script>
 (function () {
   var csrf = '', me = {}, devices = [], fws = [];
@@ -136,9 +150,10 @@ th{color:var(--mut);font-weight:600;font-size:12px}.tw{overflow-x:auto}
         tr.appendChild(c4);
         var s = d.settings || {}; var txt = Object.keys(s).map(function (k) { return k + '=' + s[k]; }).join('\n');
         var c5 = el('td', txt, 'mut'); c5.style.whiteSpace = 'pre-line'; c5.style.fontSize = '12px'; tr.appendChild(c5);
-        var c6 = el('td'); var rn = el('button', 'Назва', 'sec'); rn.onclick = function () { var n = prompt('Назва плати', d.name || ''); if (n !== null) api('POST', '/admin/api/device', { id: d.id, action: 'rename', name: n }).then(refresh); };
+        var c6 = el('td'); var cf = el('button', 'Налаштувати'); cf.onclick = function () { openCfg(d); };
+        var rn = el('button', 'Назва', 'sec'); rn.onclick = function () { var n = prompt('Назва плати', d.name || ''); if (n !== null) api('POST', '/admin/api/device', { id: d.id, action: 'rename', name: n }).then(refresh); };
         var fg = el('button', 'Забути', 'sec'); fg.onclick = function () { if (confirm('Видалити плату з реєстру? Якщо вона ввімкнена, вона зареєструється знову сама при наступному зв\u2019язку.')) api('POST', '/admin/api/device', { id: d.id, action: 'forget' }).then(refresh); };
-        c6.appendChild(rn); c6.appendChild(document.createTextNode(' ')); c6.appendChild(fg); tr.appendChild(c6);
+        c6.appendChild(cf); c6.appendChild(document.createTextNode(' ')); c6.appendChild(rn); c6.appendChild(document.createTextNode(' ')); c6.appendChild(fg); tr.appendChild(c6);
         tb.appendChild(tr);
       });
       var fb = $('fws'); fb.textContent = '';
@@ -178,6 +193,66 @@ th{color:var(--mut);font-weight:600;font-size:12px}.tw{overflow-x:auto}
     var f = $('upfile').files[0]; if (!f) return msg('umsg', 'Виберіть файл .bin', true);
     var url = '/admin/api/firmware?chip=' + encodeURIComponent($('upchip').value) + '&version=' + encodeURIComponent($('upver').value) + '&notes=' + encodeURIComponent($('upnote').value);
     api('POST', url, undefined, f).then(function (j) { msg('umsg', 'Завантажено, MD5 ' + j.md5); refresh(); }).catch(function (e) { msg('umsg', e.message, true); });
+  };
+
+  // ---- вікно «Налаштувати» для однієї плати
+  var REGIONS = [['off','Без графіка (не використовувати)'],['kyiv','м. Київ (ДТЕК)'],['kyiv-region','Київська область (ДТЕК)'],['dnipro','Дніпро та область (ДТЕК)'],['odesa','Одеса та область (ДТЕК)'],['vinnytsia','Вінницька область'],['zhytomyr','Житомирська область'],['zaporizhzhia','Запорізька область'],['lviv','Львівська область'],['ivano-frankivsk','Івано-Франківська область'],['ternopil','Тернопільська область'],['zakarpattia','Закарпатська область'],['khmelnytskyi','Хмельницька область'],['chernihiv','Чернігівська область'],['cherkasy','Черкаська область'],['poltava','Полтавська область'],['kharkiv','Харківська область'],['rivne','Рівненська область'],['dnipro-cek','Дніпро (ЦЕК, дані з Telegram-каналу)']];
+  var GROUPS = [];
+  for (var ga = 1; ga <= 6; ga++) for (var gb = 1; gb <= 2; gb++) GROUPS.push(['GPV' + ga + '.' + gb, 'Черга ' + ga + '.' + gb]);
+  for (var gc = 7; gc <= 18; gc++) GROUPS.push(['GPV' + gc + '.1', 'Черга ' + gc + '.1 (Дніпро)']);
+  var CFG = [
+    ['Графік відключень'],
+    { k: 'outage_region', label: 'Регіон', opts: REGIONS, custom: true, chk: /^(?:(?:oe|vn)\/[A-Za-z0-9_-]{3,50}|[a-z0-9-]{2,40})$/, hint: 'kyiv-region, oe/<ім’я> або vn/<ім’я>' },
+    { k: 'outage_group', label: 'Черга (група)', opts: GROUPS, custom: true, chk: /^GPV\d{1,2}\.\d$/, hint: 'вигляд GPV3.2' },
+    { k: 'schedule_image', label: 'Картинка графіка в Telegram', opts: [['changes', 'Кольорова при зміні графіка'], ['weekly', 'З графіком на тиждень'], ['days', 'Сьогодні і завтра'], ['none', 'Без картинки']] },
+    { k: 'daily_image', label: 'Картинка щоденного повідомлення (00:05)', opts: [['days', 'Таблиця на сьогодні'], ['weekly', 'З графіком на тиждень'], ['none', 'Без картинки']] },
+    { k: 'schedule_messages', label: 'Повідомлення про зміну графіка', opts: [['replace', 'Замінювати (старі години закреслені, попереднє видаляється)'], ['all', 'Усі повідомлення']] },
+    ['Telegram'],
+    { k: 'telegram_chat_id', label: 'Chat ID власника', chk: /^-?\d{5,18}$/, hint: 'лише цифри, для групи починається з -' },
+    { k: 'telegram_group_id', label: 'Group ID (необов’язково)', chk: /^(?:-?\d{5,18})?$/, hint: 'цифри або порожньо' }
+  ];
+  var cfgDev = null, cfgOrig = {};
+  function openCfg(d) {
+    cfgDev = d; cfgOrig = d.settings || {};
+    $('cfgt').textContent = 'Налаштування: ' + (d.name || d.mac);
+    var box = $('cfgf'); box.textContent = ''; $('cfgmsg').textContent = '';
+    CFG.forEach(function (f) {
+      if (Array.isArray(f)) { box.appendChild(el('h3', f[0])); return; }
+      if (cfgOrig[f.k] === undefined) return;   // стара прошивка цього не повідомляє
+      box.appendChild(el('label', f.label));
+      var cur = cfgOrig[f.k], inp;
+      if (f.opts) {
+        inp = el('select');
+        var found = false;
+        f.opts.forEach(function (o) { var op = el('option', o[1]); op.value = o[0]; if (o[0] === cur) { op.selected = true; found = true; } inp.appendChild(op); });
+        if (f.custom) { var oc = el('option', 'Інший…'); oc.value = '__custom'; if (!found) oc.selected = true; inp.appendChild(oc); }
+      } else { inp = el('input'); inp.value = cur; }
+      inp.id = 'cf_' + f.k; box.appendChild(inp);
+      if (f.custom) {
+        var ci = el('input'); ci.id = 'cfc_' + f.k; ci.placeholder = f.hint; ci.value = cur; ci.style.marginTop = '6px';
+        ci.hidden = inp.value !== '__custom'; inp.onchange = function () { ci.hidden = inp.value !== '__custom'; }; box.appendChild(ci);
+      } else if (f.hint) box.appendChild(el('div', f.hint, 'note'));
+    });
+    if (!box.querySelector('select,input')) box.appendChild(el('div', 'Плата ще не передала свої налаштування. Зачекайте на наступний зв’язок.', 'mut'));
+    $('cfgm').hidden = false;
+  }
+  $('cfgcancel').onclick = function () { $('cfgm').hidden = true; };
+  $('cfgsave').onclick = function () {
+    var jobs = [], bad = null;
+    CFG.forEach(function (f) {
+      if (Array.isArray(f) || cfgOrig[f.k] === undefined) return;
+      var inp = $('cf_' + f.k); if (!inp) return;
+      var v = inp.value; if (v === '__custom') v = $('cfc_' + f.k).value.trim();
+      if (f.chk && !f.chk.test(v)) { bad = f.label + ': ' + (f.hint || 'недопустиме значення'); return; }
+      if (v !== cfgOrig[f.k]) jobs.push({ key: f.k, value: v });
+    });
+    if (bad) return msg('cfgmsg', bad, true);
+    if (!jobs.length) return msg('cfgmsg', 'Нічого не змінено', true);
+    var left = jobs.length;
+    jobs.reduce(function (p, j) {
+      return p.then(function () { return api('POST', '/admin/api/command', { type: 'set', args: j, devices: [cfgDev.id] }); });
+    }, Promise.resolve()).then(function () { msg('cfgmsg', 'У чергу додано змін: ' + jobs.length); refresh(); setTimeout(function () { $('cfgm').hidden = true; }, 1200); })
+      .catch(function (e) { msg('cfgmsg', e.message, true); });
   };
   boot();
 })();

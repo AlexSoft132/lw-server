@@ -53,6 +53,8 @@ SETTINGS = {
     "schedule_messages": re.compile(r"^(replace|all)$"),
     "outage_region": re.compile(r"^(?:(?:oe|vn)/[A-Za-z0-9_-]{3,50}|[a-z0-9-]{2,40})$"),
     "outage_group": re.compile(r"^GPV\d{1,2}\.\d$"),
+    "telegram_chat_id": re.compile(r"^-?\d{5,18}$"),
+    "telegram_group_id": re.compile(r"^(?:-?\d{5,18})?$"),
 }
 COMMANDS = ("test_telegram", "test_schedule", "test_daily", "restart", "set", "update")
 
