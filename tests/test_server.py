@@ -113,6 +113,24 @@ cid = [c["id"] for c in r["commands"] if c["type"] == "test_daily"][0]
 check(API("POST", "/v1/ack", {"id": cid, "ok": True, "msg": "sent"}, headers=H)[0] == 200, "ack")
 code, r = API("POST", "/v1/heartbeat", {"fw": "1.1"}, headers=H)
 check(all(c["id"] != cid for c in r["commands"]), "підтверджена команда більше не приходить")
+TOK = "123456789:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+code, r = PAN("POST", "/admin/api/command", {"type": "set", "args": {"key": "telegram_token", "value": TOK}, "devices": [did]}, headers=CS, jar=jar)
+check(code == 200, "токен бота можна змінити віддалено")
+code, r = PAN("POST", "/admin/api/command", {"type": "set", "args": {"key": "telegram_token", "value": "bad"}, "devices": [did]}, headers=CS, jar=jar)
+check(code == 400, "некоректний токен відхиляється")
+code, r = PAN("POST", "/admin/api/command", {"type": "set", "args": {"key": "web_port", "value": "6053"}, "devices": [did]}, headers=CS, jar=jar)
+check(code == 400, "порт 6053 відхиляється")
+code, r = PAN("POST", "/admin/api/command", {"type": "set", "args": {"key": "web_password", "value": "abc"}, "devices": [did]}, headers=CS, jar=jar)
+check(code == 400, "короткий пароль відхиляється")
+code, lst = PAN("GET", "/admin/api/commands", None, headers=CS, jar=jar)
+check(TOK not in json.dumps(lst), "токен не показується в списку команд")
+code, r = API("POST", "/v1/heartbeat", {"fw": "1.1"}, headers=H)
+tc = [c for c in r["commands"] if c.get("key") == "telegram_token"]
+check(tc and tc[0]["value"] == TOK, "плата отримує значення токена")
+API("POST", "/v1/ack", {"id": tc[0]["id"], "ok": True, "msg": "ok"}, headers=H)
+check(TOK not in json.dumps([dict(x) for x in S.q("SELECT * FROM commands")]), "після виконання токен стертий з бази")
+code, r = API("POST", "/v1/heartbeat", {"fw": "1.1", "settings": {"telegram_token": TOK, "web_password": "secret1234"}}, headers=H)
+check("telegram_token" not in json.loads(S.q("SELECT settings FROM devices WHERE id=?", (did,), one=True)["settings"]), "токен з heartbeat ігнорується")
 
 # --- прошивки
 fwbin = bytes([0xE9]) + os.urandom(200_000)

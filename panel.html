@@ -91,7 +91,7 @@ th{color:var(--mut);font-weight:600;font-size:12px}.tw{overflow-x:auto}
     <div id="cfgf"></div>
     <div class="row" style="margin-top:14px"><button id="cfgsave">Зберегти</button><button class="sec" id="cfgcancel">Скасувати</button></div>
     <div id="cfgmsg" class="msg"></div>
-    <div class="mut" style="font-size:12px">Зміни дійдуть до плати при наступному зв’язку (до 10 хв). Токен бота, паролі та Wi-Fi віддалено не змінюються: лише на самій платі.</div>
+    <div class="mut" style="font-size:12px">Зміни дійдуть до плати при наступному зв’язку (до 10 хв). Wi-Fi віддалено не змінюється. Токен і паролі передаються платі й стираються з сервера після виконання.</div>
   </div>
 </div>
 
@@ -209,8 +209,16 @@ th{color:var(--mut);font-weight:600;font-size:12px}.tw{overflow-x:auto}
     { k: 'schedule_messages', label: 'Повідомлення про зміну графіка', opts: [['replace', 'Замінювати (старі години закреслені, попереднє видаляється)'], ['all', 'Усі повідомлення']] },
     ['Telegram'],
     { k: 'telegram_chat_id', label: 'Chat ID власника', chk: /^-?\d{5,18}$/, hint: 'лише цифри, для групи починається з -' },
-    { k: 'telegram_group_id', label: 'Group ID (необов’язково)', chk: /^(?:-?\d{5,18})?$/, hint: 'цифри або порожньо' }
+    { k: 'telegram_group_id', label: 'Group ID (необов’язково)', chk: /^(?:-?\d{5,18})?$/, hint: 'цифри або порожньо' },
+    { k: 'telegram_token', secret: true, label: 'Токен бота', chk: /^\d{6,}:[A-Za-z0-9_-]{30,64}$/, hint: 'порожньо = не змінювати. Вигляд 123456789:AAxxxx…' },
+    ['Доступ до сторінки плати (плата перезавантажиться)'],
+    { k: 'web_username', label: 'Логін', chk: /^[\x21-\x7e]{1,32}$/, hint: 'без пробілів, до 32 символів' },
+    { k: 'web_port', label: 'Порт сторінки', chk: /^\d{2,5}$/, hint: '80 або 1024–65535 (крім 6053 і 3232)' },
+    { k: 'web_password', secret: true, label: 'Новий пароль сторінки', chk: /^[\x20-\x7e]{4,64}$/, hint: 'порожньо = не змінювати. 4–64 символи' },
+    { k: 'ap_password', secret: true, label: 'Новий пароль точки доступу', chk: /^[\x20-\x7e]{8,63}$/, hint: 'порожньо = не змінювати. 8–63 символи' },
+    { k: 'ota_password', secret: true, label: 'Новий пароль OTA', chk: /^[\x20-\x7e]{4,64}$/, hint: 'порожньо = не змінювати. 4–64 символи' }
   ];
+  function cfgHas(f) { return f.secret ? cfgOrig.web_username !== undefined : cfgOrig[f.k] !== undefined; }
   var cfgDev = null, cfgOrig = {};
   function openCfg(d) {
     cfgDev = d; cfgOrig = d.settings || {};
@@ -218,10 +226,11 @@ th{color:var(--mut);font-weight:600;font-size:12px}.tw{overflow-x:auto}
     var box = $('cfgf'); box.textContent = ''; $('cfgmsg').textContent = '';
     CFG.forEach(function (f) {
       if (Array.isArray(f)) { box.appendChild(el('h3', f[0])); return; }
-      if (cfgOrig[f.k] === undefined) return;   // стара прошивка цього не повідомляє
+      if (!cfgHas(f)) return;   // стара прошивка цього не повідомляє
       box.appendChild(el('label', f.label));
-      var cur = cfgOrig[f.k], inp;
-      if (f.opts) {
+      var cur = f.secret ? '' : cfgOrig[f.k], inp;
+      if (f.secret) { inp = el('input'); inp.type = 'password'; inp.autocomplete = 'new-password'; inp.placeholder = 'не змінювати'; }
+      else if (f.opts) {
         inp = el('select');
         var found = false;
         f.opts.forEach(function (o) { var op = el('option', o[1]); op.value = o[0]; if (o[0] === cur) { op.selected = true; found = true; } inp.appendChild(op); });
@@ -240,11 +249,12 @@ th{color:var(--mut);font-weight:600;font-size:12px}.tw{overflow-x:auto}
   $('cfgsave').onclick = function () {
     var jobs = [], bad = null;
     CFG.forEach(function (f) {
-      if (Array.isArray(f) || cfgOrig[f.k] === undefined) return;
+      if (Array.isArray(f) || !cfgHas(f)) return;
       var inp = $('cf_' + f.k); if (!inp) return;
       var v = inp.value; if (v === '__custom') v = $('cfc_' + f.k).value.trim();
+      if (f.secret && v === '') return;
       if (f.chk && !f.chk.test(v)) { bad = f.label + ': ' + (f.hint || 'недопустиме значення'); return; }
-      if (v !== cfgOrig[f.k]) jobs.push({ key: f.k, value: v });
+      if (f.secret || v !== cfgOrig[f.k]) jobs.push({ key: f.k, value: v });
     });
     if (bad) return msg('cfgmsg', bad, true);
     if (!jobs.length) return msg('cfgmsg', 'Нічого не змінено', true);

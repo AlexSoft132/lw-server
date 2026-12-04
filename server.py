@@ -55,6 +55,16 @@ SETTINGS = {
     "outage_group": re.compile(r"^GPV\d{1,2}\.\d$"),
     "telegram_chat_id": re.compile(r"^-?\d{5,18}$"),
     "telegram_group_id": re.compile(r"^(?:-?\d{5,18})?$"),
+    "web_username": re.compile(r"^[\x21-\x7e]{1,32}$"),
+    "web_port": re.compile(r"^(?:80|(?:102[4-9]|10[3-9]\d|1[1-9]\d\d|[2-9]\d{3}|[1-5]\d{4}|6[0-4]\d{3}|65[0-4]\d\d|655[0-2]\d|6553[0-5]))$"),
+}
+# Секретні налаштування: сервер лише передає їх платі. З heartbeat не читаються, у панелі не показуються,
+# після виконання команди значення стирається з бази.
+SECRET_SETTINGS = {
+    "telegram_token": re.compile(r"^\d{6,}:[A-Za-z0-9_-]{30,64}$"),
+    "web_password": re.compile(r"^[\x20-\x7e]{4,64}$"),
+    "ap_password": re.compile(r"^[\x20-\x7e]{8,63}$"),
+    "ota_password": re.compile(r"^[\x20-\x7e]{4,64}$"),
 }
 COMMANDS = ("test_telegram", "test_schedule", "test_daily", "restart", "set", "update")
 
@@ -118,6 +128,18 @@ def now():
 
 def audit(who, what):
     q("INSERT INTO audit(at, who, what) VALUES(?,?,?)", (now(), who, what[:300]))
+
+
+def scrub_secrets():
+    """Стирає значення секретних налаштувань у виконаних/відхилених/замінених командах."""
+    for r in q("SELECT id, args FROM commands WHERE type='set' AND status NOT IN ('pending','sent')"):
+        try:
+            a = json.loads(r["args"] or "{}")
+        except ValueError:
+            continue
+        if a.get("key") in SECRET_SETTINGS and a.get("value"):
+            a["value"] = ""
+            q("UPDATE commands SET args=? WHERE id=?", (json.dumps(a), r["id"]))
 
 
 def rate_hit(bucket, limit, window):
@@ -236,9 +258,12 @@ def validate_command(ctype, args):
         return None, "невідома команда"
     if ctype == "set":
         key, val = args.get("key"), args.get("value")
-        if key not in SETTINGS:
+        rx = SETTINGS.get(key) or SECRET_SETTINGS.get(key)
+        if rx is None:
             return None, "це налаштування не можна міняти віддалено"
-        if not isinstance(val, str) or not SETTINGS[key].match(val):
+        if key == "web_port" and val in ("6053", "3232"):
+            return None, "недопустиме значення"
+        if not isinstance(val, str) or not rx.match(val):
             return None, "недопустиме значення"
         return {"key": key, "value": val}, None
     if ctype == "update":
@@ -382,6 +407,7 @@ class ApiHandler(Base):
         for r in q("SELECT * FROM commands WHERE device_id=? AND status IN ('pending','sent') ORDER BY id LIMIT 5", (dev["id"],)):
             if r["attempts"] >= 3:
                 q("UPDATE commands SET status='failed', result='немає підтвердження' WHERE id=?", (r["id"],))
+                scrub_secrets()
                 continue
             args = json.loads(r["args"] or "{}")
             item = {"id": r["id"], "type": r["type"]}
@@ -405,6 +431,7 @@ class ApiHandler(Base):
         res = str(d.get("msg", ""))[:200]
         q("UPDATE commands SET status=?, acked_at=?, result=? WHERE id=? AND device_id=?",
           ("done" if d.get("ok") else "failed", now(), res, cid, dev["id"]))
+        scrub_secrets()
         self.send(200, {"ok": True})
 
 
@@ -462,7 +489,18 @@ class PanelHandler(Base):
             rows = q("SELECT c.*, d.name, d.mac FROM commands c JOIN devices d ON d.id=c.device_id "
                      + ("WHERE c.device_id=? " if did.isdigit() else "") + "ORDER BY c.id DESC LIMIT 50",
                      (int(did),) if did.isdigit() else ())
-            return self.send(200, [dict(r) for r in rows])
+            out = []
+            for r in rows:
+                r = dict(r)
+                try:
+                    a = json.loads(r["args"] or "{}")
+                    if a.get("key") in SECRET_SETTINGS:
+                        a["value"] = "••••" if a.get("value") else ""
+                        r["args"] = json.dumps(a)
+                except ValueError:
+                    pass
+                out.append(r)
+            return self.send(200, out)
         if u.path == "/admin/api/audit":
             if not self.need_auth():
                 return
@@ -546,7 +584,8 @@ class PanelHandler(Base):
                   (did, '%"key": "' + a["key"] + '"%'))
             q("INSERT INTO commands(device_id, type, args, created_at) VALUES(?,?,?,?)", (did, d["type"], json.dumps(a), now()))
             n += 1
-        audit("panel", f"command {d['type']} x{n}")
+        scrub_secrets()
+        audit("panel", f"command {d['type']}" + (f" {args['key']}" if d["type"] == "set" else "") + f" x{n}")
         self.send(200, {"queued": n})
 
     def device_edit(self):
