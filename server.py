@@ -1,0 +1,654 @@
+#!/usr/bin/env python3
+"""lw-server: реєстрація, керування і оновлення плат Light Watcher.
+
+Без зовнішніх залежностей (Python 3.10+). Два окремих слухачі:
+  * API для плат   (127.0.0.1:api_port)   - реєстрація, heartbeat, команди, прошивки; панелі там немає
+  * Панель         (127.0.0.1:panel_port) - вхід (пароль + TOTP), список плат, команди, прошивки; API плат там немає
+Перед ними стоїть Apache/nginx з HTTPS, який проксує кожен домен на свій порт.
+
+Команди:  server.py run | set-admin | show-totp
+Налаштування: файл JSON (змінна LW_CONFIG, за замовчуванням /etc/lw-server.json).
+"""
+import base64
+import getpass
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import sqlite3
+import struct
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+DEFAULTS = {
+    "data_dir": "/var/lib/lw-server",
+    "api_host": "api.light-watcher.pp.ua",
+    "panel_host": "lw.zako.pp.ua",
+    "api_port": 8701,
+    "panel_port": 8702,
+    "bind": "127.0.0.1",
+    "ip_header": "X-Forwarded-For",     # береться ОСТАННІЙ елемент (його дописує наш проксі)
+    "heartbeat_interval": 600,
+    "online_after": 1500,                # секунд без heartbeat -> "не в мережі"
+    "register_per_hour": 10,             # реєстрацій з однієї адреси за годину
+    "panel_ip_allow": [],                # порожній список = без обмеження; інакше лише ці IP/префікси
+    "max_firmware_bytes": 4 * 1024 * 1024,
+    "insecure_cookies": False,           # True лише для локальних тестів без HTTPS
+}
+
+CHIPS = ("c3", "s3", "c6")
+
+# Налаштування, які дозволено міняти віддалено, і перевірка значень (дзеркало перевірок на сторінці плати).
+# Токен Telegram, Chat ID, Wi-Fi і паролі ТУТ НЕМАЄ навмисно.
+SETTINGS = {
+    "schedule_image": re.compile(r"^(changes|weekly|days|none)$"),
+    "daily_image": re.compile(r"^(days|weekly|none)$"),
+    "schedule_messages": re.compile(r"^(replace|all)$"),
+    "outage_region": re.compile(r"^(?:(?:oe|vn)/[A-Za-z0-9_-]{3,50}|[a-z0-9-]{2,40})$"),
+    "outage_group": re.compile(r"^GPV\d{1,2}\.\d$"),
+}
+COMMANDS = ("test_telegram", "test_schedule", "test_daily", "restart", "set", "update")
+
+MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$")
+VER_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._-]{0,31}$")
+
+
+def load_config():
+    cfg = dict(DEFAULTS)
+    path = os.environ.get("LW_CONFIG", "/etc/lw-server.json")
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            cfg.update(json.load(f))
+    return cfg
+
+
+CFG = load_config()
+DB_LOCK = threading.Lock()
+_DB = None
+
+
+def db():
+    global _DB
+    if _DB is None:
+        os.makedirs(CFG["data_dir"], exist_ok=True)
+        _DB = sqlite3.connect(os.path.join(CFG["data_dir"], "lw.sqlite"), check_same_thread=False, isolation_level=None)
+        _DB.row_factory = sqlite3.Row
+        _DB.executescript("""
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE IF NOT EXISTS devices(
+          id INTEGER PRIMARY KEY, mac TEXT UNIQUE NOT NULL, token_hash TEXT NOT NULL, name TEXT DEFAULT '',
+          chip TEXT DEFAULT '', fw TEXT DEFAULT '', created_at INTEGER, last_seen INTEGER DEFAULT 0, last_ip TEXT DEFAULT '',
+          power INTEGER, uptime INTEGER, rssi INTEGER, heap INTEGER, settings TEXT DEFAULT '{}');
+        CREATE TABLE IF NOT EXISTS commands(
+          id INTEGER PRIMARY KEY, device_id INTEGER NOT NULL, type TEXT NOT NULL, args TEXT DEFAULT '{}',
+          status TEXT DEFAULT 'pending', attempts INTEGER DEFAULT 0, created_at INTEGER, sent_at INTEGER, acked_at INTEGER, result TEXT DEFAULT '');
+        CREATE TABLE IF NOT EXISTS firmware(
+          id INTEGER PRIMARY KEY, chip TEXT NOT NULL, version TEXT NOT NULL, md5 TEXT NOT NULL, size INTEGER, uploaded_at INTEGER, notes TEXT DEFAULT '',
+          UNIQUE(chip, version));
+        CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
+        CREATE TABLE IF NOT EXISTS sessions(sid_hash TEXT PRIMARY KEY, csrf TEXT, created_at INTEGER, expires_at INTEGER);
+        CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, at INTEGER, who TEXT, what TEXT);
+        CREATE TABLE IF NOT EXISTS ratelimit(bucket TEXT, at INTEGER);
+        CREATE INDEX IF NOT EXISTS rl ON ratelimit(bucket, at);
+        """)
+    return _DB
+
+
+def q(sql, args=(), one=False):
+    with DB_LOCK:
+        cur = db().execute(sql, args)
+        rows = cur.fetchall()
+    if one:
+        return rows[0] if rows else None
+    return rows
+
+
+def now():
+    return int(time.time())
+
+
+def audit(who, what):
+    q("INSERT INTO audit(at, who, what) VALUES(?,?,?)", (now(), who, what[:300]))
+
+
+def rate_hit(bucket, limit, window):
+    """True, якщо ліміт ще не вичерпано (і запис додається)."""
+    t = now()
+    with DB_LOCK:
+        c = db()
+        c.execute("DELETE FROM ratelimit WHERE at < ?", (t - 86400,))
+        n = c.execute("SELECT COUNT(*) FROM ratelimit WHERE bucket=? AND at>=?", (bucket, t - window)).fetchone()[0]
+        if n >= limit:
+            return False
+        c.execute("INSERT INTO ratelimit(bucket, at) VALUES(?,?)", (bucket, t))
+    return True
+
+
+def rate_count(bucket, window):
+    return q("SELECT COUNT(*) c FROM ratelimit WHERE bucket=? AND at>=?", (bucket, now() - window), one=True)["c"]
+
+
+def kv_get(k, default=None):
+    r = q("SELECT v FROM kv WHERE k=?", (k,), one=True)
+    return r["v"] if r else default
+
+
+def kv_set(k, v):
+    q("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, v))
+
+
+# ----------------------------------------------------------------------------- паролі і TOTP
+def hash_password(password, salt=None, iters=200_000):
+    salt = salt or secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, iters)
+    return f"pbkdf2${iters}${base64.b64encode(salt).decode()}${base64.b64encode(dk).decode()}"
+
+
+def check_password(password, stored):
+    try:
+        _, iters, salt, dk = stored.split("$")
+        calc = hashlib.pbkdf2_hmac("sha256", password.encode(), base64.b64decode(salt), int(iters))
+        return hmac.compare_digest(calc, base64.b64decode(dk))
+    except Exception:
+        return False
+
+
+def totp_code(secret_b32, t=None, step=30, digits=6):
+    key = base64.b32decode(secret_b32.upper() + "=" * (-len(secret_b32) % 8))
+    counter = int((t if t is not None else time.time()) // step)
+    h = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    o = h[-1] & 0x0F
+    code = (struct.unpack(">I", h[o:o + 4])[0] & 0x7FFFFFFF) % (10 ** digits)
+    return str(code).zfill(digits)
+
+
+def totp_check(secret_b32, code, t=None):
+    code = (code or "").strip().replace(" ", "")
+    if not re.fullmatch(r"\d{6}", code):
+        return False
+    t = t if t is not None else time.time()
+    last = int(kv_get("totp_last", "0") or 0)
+    for off in (-1, 0, 1):
+        ts = t + off * 30
+        if hmac.compare_digest(totp_code(secret_b32, ts), code):
+            counter = int(ts // 30)
+            if counter <= last:          # той самий код двічі не приймаємо
+                return False
+            kv_set("totp_last", str(counter))
+            return True
+    return False
+
+
+# ----------------------------------------------------------------------------- допоміжне
+def sha256(s):
+    return hashlib.sha256(s.encode()).hexdigest()
+
+
+def client_ip(handler):
+    peer = handler.client_address[0]
+    hdr = handler.headers.get(CFG["ip_header"], "")
+    if hdr and peer in ("127.0.0.1", "::1"):
+        parts = [p.strip() for p in hdr.split(",") if p.strip()]
+        if parts:
+            return parts[-1]
+    return peer
+
+
+def ip_allowed(ip):
+    allow = CFG["panel_ip_allow"]
+    if not allow:
+        return True
+    return any(ip == a or (a.endswith(".") and ip.startswith(a)) for a in allow)
+
+
+def fw_path(chip, version):
+    return os.path.join(CFG["data_dir"], "firmware", chip, version + ".bin")
+
+
+def device_json(r):
+    t = now()
+    try:
+        settings = json.loads(r["settings"] or "{}")
+    except Exception:
+        settings = {}
+    pend = q("SELECT COUNT(*) c FROM commands WHERE device_id=? AND status IN ('pending','sent')", (r["id"],), one=True)["c"]
+    return {
+        "id": r["id"], "mac": r["mac"], "name": r["name"], "chip": r["chip"], "fw": r["fw"],
+        "last_seen": r["last_seen"], "ago": (t - r["last_seen"]) if r["last_seen"] else None,
+        "online": bool(r["last_seen"] and t - r["last_seen"] <= CFG["online_after"]),
+        "ip": r["last_ip"], "power": r["power"], "uptime": r["uptime"], "rssi": r["rssi"], "heap": r["heap"],
+        "settings": settings, "pending": pend,
+    }
+
+
+def validate_command(ctype, args):
+    """Повертає (args_очищені, помилка)."""
+    if ctype not in COMMANDS:
+        return None, "невідома команда"
+    if ctype == "set":
+        key, val = args.get("key"), args.get("value")
+        if key not in SETTINGS:
+            return None, "це налаштування не можна міняти віддалено"
+        if not isinstance(val, str) or not SETTINGS[key].match(val):
+            return None, "недопустиме значення"
+        return {"key": key, "value": val}, None
+    if ctype == "update":
+        chip, ver = args.get("chip"), args.get("version")
+        if chip not in CHIPS or not isinstance(ver, str) or not VER_RE.match(ver):
+            return None, "некоректні chip/version"
+        fw = q("SELECT md5 FROM firmware WHERE chip=? AND version=?", (chip, ver), one=True)
+        if not fw:
+            return None, "такої прошивки немає"
+        return {"chip": chip, "version": ver, "md5": fw["md5"]}, None
+    return {}, None
+
+
+# ----------------------------------------------------------------------------- базовий обробник
+class Base(BaseHTTPRequestHandler):
+    server_version = "lw-server"
+    sys_version = ""
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write("%s %s\n" % (self.client_address[0], fmt % args))
+
+    def send(self, code, body=b"", ctype="application/json", headers=None):
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
+        elif isinstance(body, str):
+            body = body.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype + ("; charset=utf-8" if ctype.startswith("text/") or ctype == "application/json" else ""))
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def read_body(self, limit=65536):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > limit:
+            raise ValueError("too large")
+        return self.rfile.read(n) if n else b""
+
+    def read_json(self, limit=65536):
+        raw = self.read_body(limit)
+        try:
+            d = json.loads(raw or b"{}")
+        except Exception:
+            raise ValueError("bad json")
+        if not isinstance(d, dict):
+            raise ValueError("bad json")
+        return d
+
+    def handle_one_request(self):
+        try:
+            super().handle_one_request()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+# ----------------------------------------------------------------------------- API для плат
+class ApiHandler(Base):
+    def device_auth(self):
+        auth = self.headers.get("Authorization", "")
+        if not auth.startswith("Bearer "):
+            return None
+        tok = auth[7:].strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{20,80}", tok):
+            return None
+        return q("SELECT * FROM devices WHERE token_hash=?", (sha256(tok),), one=True)
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+        m = re.fullmatch(r"/fw/(c3|s3|c6)/([0-9A-Za-z][0-9A-Za-z._-]{0,31})\.bin", path)
+        if m:
+            p = fw_path(m.group(1), m.group(2))
+            if not os.path.isfile(p):
+                return self.send(404, {"error": "not found"})
+            with open(p, "rb") as f:
+                data = f.read()
+            return self.send(200, data, "application/octet-stream")
+        if path == "/v1/ping":
+            return self.send(200, {"ok": True, "time": now()})
+        self.send(404, {"error": "not found"})
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+        try:
+            if path == "/v1/register":
+                return self.register()
+            if path == "/v1/heartbeat":
+                return self.heartbeat()
+            if path == "/v1/ack":
+                return self.ack()
+        except ValueError:
+            return self.send(400, {"error": "bad request"})
+        self.send(404, {"error": "not found"})
+
+    def register(self):
+        ip = client_ip(self)
+        d = self.read_json()
+        mac = str(d.get("mac", "")).upper()
+        chip = str(d.get("chip", "")).lower()
+        if not MAC_RE.match(mac) or chip not in CHIPS:
+            return self.send(400, {"error": "mac/chip"})
+        if not rate_hit("reg:" + ip, CFG["register_per_hour"], 3600):
+            return self.send(429, {"error": "too many registrations"})
+        existing = q("SELECT * FROM devices WHERE mac=?", (mac,), one=True)
+        if existing:
+            return self.send(409, {"error": "already registered"})
+        token = secrets.token_urlsafe(32)
+        name = re.sub(r"[^\w .-]", "", str(d.get("name", "")))[:40]
+        q("INSERT INTO devices(mac, token_hash, name, chip, fw, created_at, last_seen, last_ip) VALUES(?,?,?,?,?,?,?,?)",
+          (mac, sha256(token), name, chip, str(d.get("fw", ""))[:40], now(), now(), ip))
+        audit("device", f"register {mac} {chip}")
+        self.send(200, {"token": token, "interval": CFG["heartbeat_interval"]})
+
+    def heartbeat(self):
+        dev = self.device_auth()
+        if not dev:
+            return self.send(401, {"error": "unauthorized"})
+        d = self.read_json()
+        settings = {}
+        if isinstance(d.get("settings"), dict):
+            for k, rx in SETTINGS.items():
+                v = d["settings"].get(k)
+                if isinstance(v, str) and rx.match(v):
+                    settings[k] = v
+
+        def num(k, lo, hi):
+            v = d.get(k)
+            return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and lo <= v <= hi else None
+
+        power = d.get("power")
+        power = (1 if power else 0) if isinstance(power, bool) else None
+        q("UPDATE devices SET last_seen=?, last_ip=?, fw=?, power=?, uptime=?, rssi=?, heap=?, settings=? WHERE id=?",
+          (now(), client_ip(self), str(d.get("fw", dev["fw"]))[:40], power, num("uptime", 0, 10 ** 10),
+           num("rssi", -150, 0), num("heap", 0, 10 ** 8), json.dumps(settings), dev["id"]))
+        cmds = []
+        for r in q("SELECT * FROM commands WHERE device_id=? AND status IN ('pending','sent') ORDER BY id LIMIT 5", (dev["id"],)):
+            if r["attempts"] >= 3:
+                q("UPDATE commands SET status='failed', result='немає підтвердження' WHERE id=?", (r["id"],))
+                continue
+            args = json.loads(r["args"] or "{}")
+            item = {"id": r["id"], "type": r["type"]}
+            if r["type"] == "set":
+                item.update(key=args["key"], value=args["value"])
+            elif r["type"] == "update":
+                item.update(version=args["version"], md5=args["md5"],
+                            url=f"https://{CFG['api_host']}/fw/{args['chip']}/{args['version']}.bin")
+            cmds.append(item)
+            q("UPDATE commands SET status='sent', attempts=attempts+1, sent_at=? WHERE id=?", (now(), r["id"]))
+        self.send(200, {"interval": CFG["heartbeat_interval"], "time": now(), "commands": cmds})
+
+    def ack(self):
+        dev = self.device_auth()
+        if not dev:
+            return self.send(401, {"error": "unauthorized"})
+        d = self.read_json()
+        cid = d.get("id")
+        if not isinstance(cid, int):
+            return self.send(400, {"error": "id"})
+        res = str(d.get("msg", ""))[:200]
+        q("UPDATE commands SET status=?, acked_at=?, result=? WHERE id=? AND device_id=?",
+          ("done" if d.get("ok") else "failed", now(), res, cid, dev["id"]))
+        self.send(200, {"ok": True})
+
+
+# ----------------------------------------------------------------------------- панель
+class PanelHandler(Base):
+    def session(self):
+        ck = self.headers.get("Cookie", "")
+        m = re.search(r"(?:^|;\s*)lwsid=([A-Za-z0-9_-]{20,80})", ck)
+        if not m:
+            return None
+        r = q("SELECT * FROM sessions WHERE sid_hash=? AND expires_at>?", (sha256(m.group(1)), now()), one=True)
+        return r
+
+    def guard(self):
+        if not ip_allowed(client_ip(self)):
+            self.send(403, {"error": "forbidden"})
+            return False
+        return True
+
+    def need_auth(self, post=False):
+        s = self.session()
+        if not s:
+            self.send(401, {"error": "login required"})
+            return None
+        if post and not hmac.compare_digest(self.headers.get("X-CSRF", ""), s["csrf"]):
+            self.send(403, {"error": "csrf"})
+            return None
+        return s
+
+    def do_GET(self):
+        if not self.guard():
+            return
+        u = urlparse(self.path)
+        if u.path in ("/", "/index.html"):
+            with open(os.path.join(HERE, "panel.html"), "rb") as f:
+                return self.send(200, f.read(), "text/html", {
+                    "Content-Security-Policy": "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; frame-ancestors 'none'",
+                    "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer"})
+        if u.path == "/admin/api/me":
+            s = self.session()
+            return self.send(200, {"auth": bool(s), "csrf": s["csrf"] if s else "",
+                                   "api_host": CFG["api_host"], "settings": list(SETTINGS), "chips": list(CHIPS)})
+        if u.path == "/admin/api/devices":
+            if not self.need_auth():
+                return
+            return self.send(200, [device_json(r) for r in q("SELECT * FROM devices ORDER BY name, id")])
+        if u.path == "/admin/api/firmware":
+            if not self.need_auth():
+                return
+            return self.send(200, [dict(r) for r in q("SELECT chip, version, md5, size, uploaded_at, notes FROM firmware ORDER BY chip, id DESC")])
+        if u.path == "/admin/api/commands":
+            if not self.need_auth():
+                return
+            did = parse_qs(u.query).get("device", [""])[0]
+            rows = q("SELECT c.*, d.name, d.mac FROM commands c JOIN devices d ON d.id=c.device_id "
+                     + ("WHERE c.device_id=? " if did.isdigit() else "") + "ORDER BY c.id DESC LIMIT 50",
+                     (int(did),) if did.isdigit() else ())
+            return self.send(200, [dict(r) for r in rows])
+        if u.path == "/admin/api/audit":
+            if not self.need_auth():
+                return
+            return self.send(200, [dict(r) for r in q("SELECT * FROM audit ORDER BY id DESC LIMIT 100")])
+        self.send(404, {"error": "not found"})
+
+    def do_POST(self):
+        if not self.guard():
+            return
+        u = urlparse(self.path)
+        try:
+            if u.path == "/admin/api/login":
+                return self.login()
+            if u.path == "/admin/api/logout":
+                s = self.need_auth(True)
+                if s:
+                    q("DELETE FROM sessions WHERE sid_hash=?", (s["sid_hash"],))
+                    self.send(200, {"ok": True}, headers={"Set-Cookie": self.cookie("", 0)})
+                return
+            if u.path == "/admin/api/command":
+                return self.queue_command()
+            if u.path == "/admin/api/device":
+                return self.device_edit()
+            if u.path == "/admin/api/firmware":
+                return self.firmware_upload(u)
+            if u.path == "/admin/api/firmware/delete":
+                return self.firmware_delete()
+        except ValueError:
+            return self.send(400, {"error": "bad request"})
+        self.send(404, {"error": "not found"})
+
+    def cookie(self, value, age):
+        flags = "HttpOnly; SameSite=Strict; Path=/" + ("" if CFG["insecure_cookies"] else "; Secure")
+        return f"lwsid={value}; Max-Age={age}; {flags}"
+
+    def login(self):
+        ip = client_ip(self)
+        if rate_count("login:" + ip, 900) >= 5:
+            return self.send(429, {"error": "забагато спроб, зачекайте 15 хвилин"})
+        d = self.read_json()
+        pw_hash, totp_secret = kv_get("admin_pw"), kv_get("admin_totp")
+        ok = bool(pw_hash and totp_secret) and check_password(str(d.get("password", "")), pw_hash)
+        ok = ok and totp_check(totp_secret, str(d.get("totp", "")))
+        if not ok:
+            rate_hit("login:" + ip, 10 ** 6, 900)   # лише додає запис невдалої спроби
+            audit("panel", f"login failed {ip}")
+            time.sleep(1)
+            return self.send(401, {"error": "невірний пароль або код"})
+        sid, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(24)
+        q("DELETE FROM sessions WHERE expires_at<?", (now(),))
+        q("INSERT INTO sessions(sid_hash, csrf, created_at, expires_at) VALUES(?,?,?,?)", (sha256(sid), csrf, now(), now() + 8 * 3600))
+        audit("panel", f"login ok {ip}")
+        self.send(200, {"ok": True, "csrf": csrf}, headers={"Set-Cookie": self.cookie(sid, 8 * 3600)})
+
+    def target_ids(self, d):
+        if d.get("all") is True:
+            return [r["id"] for r in q("SELECT id FROM devices")]
+        ids = d.get("devices")
+        if not isinstance(ids, list) or not all(isinstance(i, int) for i in ids) or len(ids) > 500:
+            raise ValueError("devices")
+        return ids
+
+    def queue_command(self):
+        if not self.need_auth(True):
+            return
+        d = self.read_json()
+        args, err = validate_command(d.get("type"), d.get("args") if isinstance(d.get("args"), dict) else {})
+        if err:
+            return self.send(400, {"error": err})
+        ids = self.target_ids(d)
+        n = 0
+        for did in ids:
+            dev = q("SELECT chip FROM devices WHERE id=?", (did,), one=True)
+            if not dev:
+                continue
+            a = args
+            if d["type"] == "update" and dev["chip"] != args["chip"]:
+                continue                                  # прошивка іншого чипа не підходить
+            if d["type"] == "set":                        # нова команда заміняє непрочитану для того ж налаштування
+                q("UPDATE commands SET status='failed', result='замінено новою' WHERE device_id=? AND type='set' AND status IN ('pending','sent') AND args LIKE ?",
+                  (did, '%"key": "' + a["key"] + '"%'))
+            q("INSERT INTO commands(device_id, type, args, created_at) VALUES(?,?,?,?)", (did, d["type"], json.dumps(a), now()))
+            n += 1
+        audit("panel", f"command {d['type']} x{n}")
+        self.send(200, {"queued": n})
+
+    def device_edit(self):
+        if not self.need_auth(True):
+            return
+        d = self.read_json()
+        did = d.get("id")
+        if not isinstance(did, int):
+            return self.send(400, {"error": "id"})
+        if d.get("action") == "rename":
+            name = re.sub(r"[^\w .-]", "", str(d.get("name", "")))[:40]
+            q("UPDATE devices SET name=? WHERE id=?", (name, did))
+        elif d.get("action") == "forget":
+            q("DELETE FROM commands WHERE device_id=?", (did,))
+            q("DELETE FROM devices WHERE id=?", (did,))
+            audit("panel", f"forget device {did}")
+        else:
+            return self.send(400, {"error": "action"})
+        self.send(200, {"ok": True})
+
+    def firmware_upload(self, u):
+        if not self.need_auth(True):
+            return
+        qs = parse_qs(u.query)
+        chip, ver = qs.get("chip", [""])[0], qs.get("version", [""])[0]
+        notes = qs.get("notes", [""])[0][:200]
+        if chip not in CHIPS or not VER_RE.match(ver):
+            return self.send(400, {"error": "chip/version"})
+        data = self.read_body(CFG["max_firmware_bytes"])
+        if len(data) < 100_000 or data[0] != 0xE9:       # образ ESP32 починається з байта 0xE9
+            return self.send(400, {"error": "це не схоже на прошивку ESP32 (.bin для OTA)"})
+        p = fw_path(chip, ver)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p + ".tmp", "wb") as f:
+            f.write(data)
+        os.replace(p + ".tmp", p)
+        md5 = hashlib.md5(data).hexdigest()
+        q("INSERT INTO firmware(chip, version, md5, size, uploaded_at, notes) VALUES(?,?,?,?,?,?) "
+          "ON CONFLICT(chip, version) DO UPDATE SET md5=excluded.md5, size=excluded.size, uploaded_at=excluded.uploaded_at, notes=excluded.notes",
+          (chip, ver, md5, len(data), now(), notes))
+        audit("panel", f"firmware upload {chip} {ver}")
+        self.send(200, {"ok": True, "md5": md5, "size": len(data)})
+
+    def firmware_delete(self):
+        if not self.need_auth(True):
+            return
+        d = self.read_json()
+        chip, ver = d.get("chip"), d.get("version")
+        if chip not in CHIPS or not isinstance(ver, str) or not VER_RE.match(ver):
+            return self.send(400, {"error": "chip/version"})
+        q("DELETE FROM firmware WHERE chip=? AND version=?", (chip, ver))
+        try:
+            os.remove(fw_path(chip, ver))
+        except FileNotFoundError:
+            pass
+        audit("panel", f"firmware delete {chip} {ver}")
+        self.send(200, {"ok": True})
+
+
+# ----------------------------------------------------------------------------- запуск
+def serve(handler, port):
+    srv = ThreadingHTTPServer((CFG["bind"], port), handler)
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+def cmd_set_admin():
+    pw = getpass.getpass("Новий пароль адміністратора (мін. 12 символів): ")
+    if len(pw) < 12:
+        sys.exit("Пароль закороткий")
+    if getpass.getpass("Повторіть пароль: ") != pw:
+        sys.exit("Паролі не збігаються")
+    kv_set("admin_pw", hash_password(pw))
+    secret = base64.b32encode(secrets.token_bytes(20)).decode().rstrip("=")
+    kv_set("admin_totp", secret)
+    kv_set("totp_last", "0")
+    q("DELETE FROM sessions")
+    print("Готово. Додайте в застосунок-автентифікатор (Google Authenticator, Aegis тощо) ключ вручну:")
+    print("  ключ:", secret)
+    print("  тип: за часом, 6 цифр, 30 с")
+
+
+def cmd_show_totp():
+    s = kv_get("admin_totp")
+    print("TOTP-ключ:", s if s else "(не задано)")
+
+
+def cmd_run():
+    db()
+    if not kv_get("admin_pw"):
+        print("УВАГА: пароль адміністратора не задано (server.py set-admin): вхід у панель неможливий", file=sys.stderr)
+    a = serve(ApiHandler, CFG["api_port"])
+    p = serve(PanelHandler, CFG["panel_port"])
+    print(f"API  http://{CFG['bind']}:{CFG['api_port']}  ({CFG['api_host']})", flush=True)
+    print(f"Панель http://{CFG['bind']}:{CFG['panel_port']}  ({CFG['panel_host']})", flush=True)
+    try:
+        while True:
+            time.sleep(3600)
+    except KeyboardInterrupt:
+        a.shutdown()
+        p.shutdown()
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
+    {"run": cmd_run, "set-admin": cmd_set_admin, "show-totp": cmd_show_totp}.get(cmd, lambda: sys.exit(__doc__))()

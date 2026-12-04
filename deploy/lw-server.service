@@ -1,0 +1,24 @@
+[Unit]
+Description=Light Watcher server (API + panel)
+After=network.target
+
+[Service]
+User=lwsrv
+Group=lwsrv
+Environment=LW_CONFIG=/etc/lw-server.json
+ExecStart=/usr/bin/python3 /opt/lw-server/server.py run
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadWritePaths=/var/lib/lw-server
+MemoryMax=300M
+
+[Install]
+WantedBy=multi-user.target

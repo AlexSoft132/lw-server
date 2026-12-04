@@ -1,0 +1,8 @@
+{
+  "api_host": "api.light-watcher.pp.ua",
+  "panel_host": "lw.zako.pp.ua",
+  "api_port": 8701,
+  "panel_port": 8702,
+  "heartbeat_interval": 600,
+  "panel_ip_allow": []
+}

@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>Light Watcher: панель</title>
+<style>
+:root{--bg:#0f1624;--card:#17213a;--line:#2a3a5e;--tx:#e8eefc;--mut:#8fa1c7;--ok:#3ecf8e;--bad:#ff6b6b;--acc:#4f8cff}
+@media (prefers-color-scheme:light){:root{--bg:#f3f6fc;--card:#fff;--line:#d6deee;--tx:#18233d;--mut:#5b6b8c;--ok:#12a566;--bad:#d63b3b;--acc:#2563eb}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:14px/1.45 system-ui,sans-serif;padding:16px}
+h1{font-size:20px;margin:0 0 12px}h2{font-size:15px;margin:0 0 10px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:14px;max-width:1200px}
+button,select,input{font:inherit;color:var(--tx);background:transparent;border:1px solid var(--line);border-radius:8px;padding:6px 10px}
+button{cursor:pointer;background:var(--acc);border-color:var(--acc);color:#fff}button.sec{background:transparent;color:var(--tx);border-color:var(--line)}
+button.bad{background:var(--bad);border-color:var(--bad)}button:disabled{opacity:.5}
+select option{color:#000}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:8px}
+table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--mut);font-weight:600;font-size:12px}.tw{overflow-x:auto}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:6px;background:var(--bad)}.dot.on{background:var(--ok)}
+.mut{color:var(--mut)}.msg{min-height:20px;margin-top:6px}.err{color:var(--bad)}.ok{color:var(--ok)}
+#login{max-width:340px;margin:60px auto}#login input{width:100%;margin-bottom:8px}
+</style>
+</head>
+<body>
+<div id="login" class="card" hidden>
+  <h1>Light Watcher</h1>
+  <input id="pw" type="password" placeholder="Пароль" autocomplete="current-password">
+  <input id="otp" type="text" inputmode="numeric" maxlength="7" placeholder="Код з застосунку" autocomplete="one-time-code">
+  <button id="go" style="width:100%">Увійти</button>
+  <div id="lmsg" class="msg err"></div>
+</div>
+
+<div id="app" hidden>
+  <div class="row" style="max-width:1200px"><h1 style="margin:0;flex:1">Light Watcher: плати</h1><span id="sum" class="mut"></span><button class="sec" id="logout">Вийти</button></div>
+
+  <div class="card">
+    <h2>Дії для вибраних плат</h2>
+    <div class="row">
+      <button class="sec" data-cmd="test_telegram">Тест Telegram</button>
+      <button class="sec" data-cmd="test_schedule">Тест графіка</button>
+      <button class="sec" data-cmd="test_daily">Тест щоденного</button>
+      <button class="sec" data-cmd="restart">Перезавантажити</button>
+    </div>
+    <div class="row">
+      <select id="skey"></select>
+      <input id="sval" placeholder="значення">
+      <button id="setbtn">Змінити налаштування</button>
+    </div>
+    <div class="row">
+      <select id="fwsel"></select>
+      <button id="updbtn">Оновити прошивку</button>
+      <span class="mut">лише плати відповідного чипа</span>
+    </div>
+    <div class="row"><label><input type="checkbox" id="allbox"> застосувати до ВСІХ плат, а не лише вибраних</label></div>
+    <div id="amsg" class="msg"></div>
+  </div>
+
+  <div class="card tw">
+    <table>
+      <thead><tr><th></th><th>Назва / MAC</th><th>Чип</th><th>Прошивка</th><th>Стан</th><th>Налаштування</th><th></th></tr></thead>
+      <tbody id="devs"></tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>Прошивки</h2>
+    <div class="tw"><table><thead><tr><th>Чип</th><th>Версія</th><th>Розмір</th><th>MD5</th><th>Коментар</th><th></th></tr></thead><tbody id="fws"></tbody></table></div>
+    <div class="row" style="margin-top:10px">
+      <select id="upchip"></select><input id="upver" placeholder="версія, напр. 2026.12.1" size="18">
+      <input id="upnote" placeholder="коментар" size="22"><input id="upfile" type="file" accept=".bin">
+      <button id="upbtn">Завантажити</button>
+    </div>
+    <div id="umsg" class="msg"></div>
+  </div>
+
+  <div class="card tw">
+    <h2>Останні команди</h2>
+    <table><thead><tr><th>Час</th><th>Плата</th><th>Команда</th><th>Статус</th><th>Результат</th></tr></thead><tbody id="cmds"></tbody></table>
+  </div>
+</div>
+
+<script>
+(function () {
+  var csrf = '', me = {}, devices = [], fws = [];
+  function $(id) { return document.getElementById(id); }
+  function el(tag, text, cls) { var e = document.createElement(tag); if (text !== undefined && text !== null) e.textContent = text; if (cls) e.className = cls; return e; }
+  function api(method, url, body, raw) {
+    var o = { method: method, headers: { 'X-CSRF': csrf }, credentials: 'same-origin' };
+    if (raw) { o.body = raw; } else if (body !== undefined) { o.body = JSON.stringify(body); o.headers['Content-Type'] = 'application/json'; }
+    return fetch(url, o).then(function (r) { return r.json().then(function (j) { if (!r.ok) throw new Error(j.error || r.status); return j; }); });
+  }
+  function msg(id, text, bad) { var m = $(id); m.textContent = text; m.className = 'msg ' + (bad ? 'err' : 'ok'); }
+  function ago(s) { if (s === null || s === undefined) return 'ніколи'; if (s < 90) return s + ' с тому'; if (s < 5400) return Math.round(s / 60) + ' хв тому'; if (s < 172800) return Math.round(s / 3600) + ' год тому'; return Math.round(s / 86400) + ' дн. тому'; }
+  function fmtTime(t) { return t ? new Date(t * 1000).toLocaleString('uk-UA') : '—'; }
+
+  function showLogin() { $('app').hidden = true; $('login').hidden = false; }
+  function boot() {
+    fetch('/admin/api/me', { credentials: 'same-origin' }).then(function (r) { return r.json(); }).then(function (j) {
+      me = j; csrf = j.csrf || '';
+      if (!j.auth) return showLogin();
+      $('login').hidden = true; $('app').hidden = false;
+      var sk = $('skey'); sk.textContent = '';
+      j.settings.forEach(function (k) { var o = el('option', k); o.value = k; sk.appendChild(o); });
+      var uc = $('upchip'); uc.textContent = '';
+      j.chips.forEach(function (c) { var o = el('option', c); o.value = c; uc.appendChild(o); });
+      refresh(); setInterval(refresh, 15000);
+    });
+  }
+  $('go').onclick = function () {
+    api('POST', '/admin/api/login', { password: $('pw').value, totp: $('otp').value }).then(function () {
+      $('pw').value = ''; $('otp').value = ''; boot();
+    }).catch(function (e) { $('lmsg').textContent = e.message; });
+  };
+  $('otp').onkeydown = $('pw').onkeydown = function (e) { if (e.key === 'Enter') $('go').click(); };
+  $('logout').onclick = function () { api('POST', '/admin/api/logout', {}).then(function () { location.reload(); }); };
+
+  function refresh() {
+    Promise.all([api('GET', '/admin/api/devices'), api('GET', '/admin/api/firmware'), api('GET', '/admin/api/commands')]).then(function (r) {
+      var keep = {}; Array.prototype.forEach.call(document.querySelectorAll('.sel:checked'), function (c) { keep[c.value] = 1; });
+      devices = r[0]; fws = r[1];
+      var on = devices.filter(function (d) { return d.online; }).length;
+      $('sum').textContent = on + ' / ' + devices.length + ' в мережі';
+      var tb = $('devs'); tb.textContent = '';
+      devices.forEach(function (d) {
+        var tr = el('tr');
+        var c0 = el('td'); var cb = el('input'); cb.type = 'checkbox'; cb.className = 'sel'; cb.value = d.id; if (keep[d.id]) cb.checked = true; c0.appendChild(cb); tr.appendChild(c0);
+        var c1 = el('td'); c1.appendChild(el('div', d.name || '(без назви)')); c1.appendChild(el('div', d.mac, 'mut')); tr.appendChild(c1);
+        tr.appendChild(el('td', d.chip.toUpperCase()));
+        tr.appendChild(el('td', d.fw || '—'));
+        var c4 = el('td'); var dot = el('span', '', 'dot' + (d.online ? ' on' : '')); c4.appendChild(dot); c4.appendChild(document.createTextNode(d.online ? 'в мережі' : 'не в мережі'));
+        c4.appendChild(el('div', ago(d.ago) + (d.ip ? ' · ' + d.ip : ''), 'mut'));
+        c4.appendChild(el('div', (d.power === 1 ? 'світло є' : d.power === 0 ? 'світла немає' : '—') + (d.rssi !== null ? ' · ' + d.rssi + ' дБм' : ''), 'mut'));
+        if (d.pending) c4.appendChild(el('div', 'команд у черзі: ' + d.pending, 'mut'));
+        tr.appendChild(c4);
+        var s = d.settings || {}; var txt = Object.keys(s).map(function (k) { return k + '=' + s[k]; }).join('\n');
+        var c5 = el('td', txt, 'mut'); c5.style.whiteSpace = 'pre-line'; c5.style.fontSize = '12px'; tr.appendChild(c5);
+        var c6 = el('td'); var rn = el('button', 'Назва', 'sec'); rn.onclick = function () { var n = prompt('Назва плати', d.name || ''); if (n !== null) api('POST', '/admin/api/device', { id: d.id, action: 'rename', name: n }).then(refresh); };
+        var fg = el('button', 'Забути', 'sec'); fg.onclick = function () { if (confirm('Видалити плату з реєстру? Якщо вона ввімкнена, вона зареєструється знову сама при наступному зв\u2019язку.')) api('POST', '/admin/api/device', { id: d.id, action: 'forget' }).then(refresh); };
+        c6.appendChild(rn); c6.appendChild(document.createTextNode(' ')); c6.appendChild(fg); tr.appendChild(c6);
+        tb.appendChild(tr);
+      });
+      var fb = $('fws'); fb.textContent = '';
+      var fsel = $('fwsel'); fsel.textContent = '';
+      fws.forEach(function (f) {
+        var tr = el('tr'); tr.appendChild(el('td', f.chip.toUpperCase())); tr.appendChild(el('td', f.version)); tr.appendChild(el('td', Math.round(f.size / 1024) + ' КБ'));
+        tr.appendChild(el('td', f.md5.slice(0, 10) + '…', 'mut')); tr.appendChild(el('td', f.notes || '')); var c = el('td');
+        var del = el('button', 'Видалити', 'sec'); del.onclick = function () { if (confirm('Видалити прошивку ' + f.chip + ' ' + f.version + '?')) api('POST', '/admin/api/firmware/delete', { chip: f.chip, version: f.version }).then(refresh); };
+        c.appendChild(del); tr.appendChild(c); fb.appendChild(tr);
+        var o = el('option', f.chip.toUpperCase() + ' ' + f.version); o.value = f.chip + '|' + f.version; fsel.appendChild(o);
+      });
+      var cb2 = $('cmds'); cb2.textContent = '';
+      r[2].forEach(function (c) {
+        var tr = el('tr'); tr.appendChild(el('td', fmtTime(c.created_at))); tr.appendChild(el('td', c.name || c.mac));
+        var a = {}; try { a = JSON.parse(c.args || '{}'); } catch (e) {}
+        tr.appendChild(el('td', c.type + (a.key ? ' ' + a.key + '=' + a.value : '') + (a.version ? ' ' + a.version : '')));
+        tr.appendChild(el('td', c.status)); tr.appendChild(el('td', c.result || '', 'mut')); cb2.appendChild(tr);
+      });
+    }).catch(function (e) { if (/login/.test(e.message)) showLogin(); });
+  }
+
+  function targets() {
+    if ($('allbox').checked) return { all: true };
+    var ids = Array.prototype.map.call(document.querySelectorAll('.sel:checked'), function (c) { return parseInt(c.value, 10); });
+    return ids.length ? { devices: ids } : null;
+  }
+  function send(type, args, label) {
+    var t = targets(); if (!t) return msg('amsg', 'Виберіть плати', true);
+    if (t.all && !confirm('Застосувати до ВСІХ плат (' + devices.length + ')?')) return;
+    var body = { type: type, args: args || {} }; if (t.all) body.all = true; else body.devices = t.devices;
+    api('POST', '/admin/api/command', body).then(function (j) { msg('amsg', 'У чергу додано: ' + j.queued + '. Плати виконають команду при наступному зв’язку (до 10 хв).'); refresh(); }).catch(function (e) { msg('amsg', e.message, true); });
+  }
+  Array.prototype.forEach.call(document.querySelectorAll('[data-cmd]'), function (b) { b.onclick = function () { send(b.getAttribute('data-cmd')); }; });
+  $('setbtn').onclick = function () { send('set', { key: $('skey').value, value: $('sval').value }); };
+  $('updbtn').onclick = function () { var v = $('fwsel').value; if (!v) return msg('amsg', 'Немає прошивок', true); var p = v.split('|'); send('update', { chip: p[0], version: p[1] }); };
+  $('upbtn').onclick = function () {
+    var f = $('upfile').files[0]; if (!f) return msg('umsg', 'Виберіть файл .bin', true);
+    var url = '/admin/api/firmware?chip=' + encodeURIComponent($('upchip').value) + '&version=' + encodeURIComponent($('upver').value) + '&notes=' + encodeURIComponent($('upnote').value);
+    api('POST', url, undefined, f).then(function (j) { msg('umsg', 'Завантажено, MD5 ' + j.md5); refresh(); }).catch(function (e) { msg('umsg', e.message, true); });
+  };
+  boot();
+})();
+</script>
+</body>
+</html>
