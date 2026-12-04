@@ -224,9 +224,11 @@ th{color:var(--mut);font-weight:600;font-size:12px}.tw{overflow-x:auto}
     cfgDev = d; cfgOrig = d.settings || {};
     $('cfgt').textContent = 'Налаштування: ' + (d.name || d.mac);
     var box = $('cfgf'); box.textContent = ''; $('cfgmsg').textContent = '';
+    var pendH = null;
     CFG.forEach(function (f) {
-      if (Array.isArray(f)) { box.appendChild(el('h3', f[0])); return; }
+      if (Array.isArray(f)) { pendH = el('h3', f[0]); return; }
       if (!cfgHas(f)) return;   // стара прошивка цього не повідомляє
+      if (pendH) { box.appendChild(pendH); pendH = null; }
       box.appendChild(el('label', f.label));
       var cur = f.secret ? '' : cfgOrig[f.k], inp;
       if (f.secret) { inp = el('input'); inp.type = 'password'; inp.autocomplete = 'new-password'; inp.placeholder = 'не змінювати'; }
