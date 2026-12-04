@@ -2,6 +2,7 @@
 # Установка lw-server на Ubuntu/Debian. Запускати від root з каталогу репозиторію: sh deploy/install.sh
 # Створює окремого користувача без оболонки, не чіпає інші сайти і налаштування сервера.
 set -eu
+PATH="$PATH:/usr/sbin:/sbin:/usr/local/sbin"; export PATH
 [ "$(id -u)" = 0 ] || { echo "Потрібен root"; exit 1; }
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
 id lwsrv >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin lwsrv
