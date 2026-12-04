@@ -10,7 +10,8 @@
 @media (prefers-color-scheme:light){:root{--bg:#f3f6fc;--card:#fff;--line:#d6deee;--tx:#18233d;--mut:#5b6b8c;--ok:#12a566;--bad:#d63b3b;--acc:#2563eb}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:14px/1.45 system-ui,sans-serif;padding:16px}
 h1{font-size:20px;margin:0 0 12px}h2{font-size:15px;margin:0 0 10px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:14px;max-width:1200px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:14px}
+#app{max-width:1200px;margin:0 auto}
 button,select,input{font:inherit;color:var(--tx);background:transparent;border:1px solid var(--line);border-radius:8px;padding:6px 10px}
 button{cursor:pointer;background:var(--acc);border-color:var(--acc);color:#fff}button.sec{background:transparent;color:var(--tx);border-color:var(--line)}
 button.bad{background:var(--bad);border-color:var(--bad)}button:disabled{opacity:.5}
@@ -37,7 +38,7 @@ th{color:var(--mut);font-weight:600;font-size:12px}.tw{overflow-x:auto}
 </div>
 
 <div id="app" hidden>
-  <div class="row" style="max-width:1200px"><h1 style="margin:0;flex:1">Light Watcher: плати</h1><span id="sum" class="mut"></span><button class="sec" id="logout">Вийти</button></div>
+  <div class="row"><h1 style="margin:0;flex:1">Light Watcher: плати</h1><span id="sum" class="mut"></span><button class="sec" id="logout">Вийти</button></div>
 
   <div class="card">
     <h2>Дії для вибраних плат</h2>
