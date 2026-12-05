@@ -360,6 +360,10 @@ th{color:var(--mut);font-weight:600;font-size:12px}.tw{overflow-x:auto}
       var c5 = el('td');
       var rf = el('button', 'Оновити', 'sec'); rf.onclick = function () { rf.disabled = true; api('POST', '/admin/api/schedules/refresh', { region: g.region }).then(loadSched).catch(function (e) { msg('sg_msg', e.message, true); rf.disabled = false; }); };
       c5.appendChild(rf);
+      c5.appendChild(document.createTextNode(' '));
+      var tgb = el('button', g.chats ? 'Telegram (' + g.chats + ')' : 'Telegram', 'sec');
+      tgb.onclick = function () { openTg({ id: g.owner, name: (names[g.region] || g.region) + ', черга ' + g.group.replace('GPV', '') }); };
+      c5.appendChild(tgb);
       if (g.manual) {
         c5.appendChild(document.createTextNode(' '));
         var dl = el('button', 'Прибрати', 'sec'); dl.onclick = function () {
@@ -435,6 +439,11 @@ th{color:var(--mut);font-weight:600;font-size:12px}.tw{overflow-x:auto}
       else if (c.last_ok) wrap.appendChild(el('div', 'Остання відправка: ' + fmtTime(c.last_ok), 'mut'));
       box.appendChild(wrap);
     });
+    if (j.is_group) {
+      box.appendChild(el('h3', 'Підписка на графік без плати'));
+      box.appendChild(el('div', 'Графіки, закреслені години, щоденний графік і оголошення надсилає сервер. Нагадування: лише «через N хв відключення». Нагадування про світло немає, бо без плати стан світла невідомий.', 'note'));
+      return;
+    }
     box.appendChild(el('h3', 'Хто надсилає графіки'));
     var sel = el('select'); [['board', 'Плата (як раніше)'], ['server', 'Сервер']].forEach(function (o) { var op = el('option', o[1]); op.value = o[0]; if (o[0] === j.sender) op.selected = true; sel.appendChild(op); });
     sel.onchange = function () {

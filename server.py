@@ -122,6 +122,7 @@ def db():
         CREATE TABLE IF NOT EXISTS tg_tokens(device_id INTEGER PRIMARY KEY, token TEXT UNIQUE NOT NULL, created_at INTEGER);
         CREATE TABLE IF NOT EXISTS tg_links(device_id INTEGER NOT NULL, chat_id INTEGER NOT NULL, kind TEXT, title TEXT DEFAULT '', created_at INTEGER,
           PRIMARY KEY(device_id, chat_id));
+        CREATE TABLE IF NOT EXISTS tg_gowners(id INTEGER PRIMARY KEY AUTOINCREMENT, region TEXT NOT NULL, grp TEXT NOT NULL, UNIQUE(region, grp));
         CREATE TABLE IF NOT EXISTS tg_sender(device_id INTEGER PRIMARY KEY, mode TEXT NOT NULL DEFAULT 'board');
         CREATE TABLE IF NOT EXISTS tg_state(device_id INTEGER NOT NULL, chat_id INTEGER NOT NULL, state TEXT DEFAULT '{}', PRIMARY KEY(device_id, chat_id));
         CREATE TABLE IF NOT EXISTS sched_groups(region TEXT NOT NULL, grp TEXT NOT NULL, added_at INTEGER, PRIMARY KEY(region, grp));
@@ -365,6 +366,7 @@ def sched_groups_in(d):
 def sched_tracked():
     """Усі відстежувані пари (регіон, група): додані вручну + вказані в налаштуваннях плат."""
     out = {(r["region"], r["grp"]) for r in q("SELECT region, grp FROM sched_groups")}
+    out |= {(r["region"], r["grp"]) for r in q("SELECT g.region, g.grp FROM tg_gowners g WHERE EXISTS (SELECT 1 FROM tg_links l WHERE l.device_id=-g.id)")}
     for r in q("SELECT settings FROM devices"):
         try:
             st = json.loads(r["settings"] or "{}")
@@ -466,6 +468,7 @@ def sched_list():
     for reg, grp in sorted(sched_tracked(), key=lambda k: (k[0], [int(x) for x in re.findall(r"\d+", k[1])])):
         c = cache.get((reg, grp))
         groups.append({"region": reg, "group": grp, "manual": (reg, grp) in manual, "boards": boards.get((reg, grp), 0),
+                       "owner": gowner_id(reg, grp), "chats": q("SELECT COUNT(*) c FROM tg_links WHERE device_id=?", (gowner_id(reg, grp),), one=True)["c"],
                        "fetched_at": c["fetched_at"] if c else None, "days": json.loads(c["days"]) if c else []})
     regions = []
     for reg in sorted({g["region"] for g in groups}):
@@ -513,6 +516,29 @@ def tg_call(method, params=None, timeout=35):
     return d["result"]
 
 
+def gowner_id(region, grp):
+    """Власник підписки на групу без плати: від'ємний номер (плати мають додатні)."""
+    q("INSERT OR IGNORE INTO tg_gowners(region, grp) VALUES(?,?)", (region, grp))
+    return -q("SELECT id FROM tg_gowners WHERE region=? AND grp=?", (region, grp), one=True)["id"]
+
+
+def owner_exists(oid):
+    if oid > 0:
+        return q("SELECT 1 FROM devices WHERE id=?", (oid,), one=True) is not None
+    return q("SELECT 1 FROM tg_gowners WHERE id=?", (-oid,), one=True) is not None
+
+
+def owner_label(oid):
+    if oid > 0:
+        r = q("SELECT name, mac FROM devices WHERE id=?", (oid,), one=True)
+        return (r["name"] or r["mac"]) if r else ""
+    g = q("SELECT region, grp FROM tg_gowners WHERE id=?", (-oid,), one=True)
+    if not g:
+        return ""
+    rg = q("SELECT name FROM sched_regions WHERE region=?", (g["region"],), one=True)
+    return "%s, черга %s" % ((rg["name"] if rg and rg["name"] else g["region"]), g["grp"][3:])
+
+
 def tg_token_for(device_id):
     r = q("SELECT token FROM tg_tokens WHERE device_id=?", (device_id,), one=True)
     if r:
@@ -550,18 +576,20 @@ def tg_handle(msg):
         return tg_say(chat_id, "Некоректне посилання підключення.")
     if not rate_hit("tg-bind:%d" % chat_id, 10, 600):
         return tg_say(chat_id, "Забагато спроб, зачекайте кілька хвилин.")
-    row = q("SELECT d.id, d.name, d.mac FROM tg_tokens t JOIN devices d ON d.id=t.device_id WHERE t.token=?", (arg,), one=True)
-    if not row:
+    tk = q("SELECT device_id FROM tg_tokens WHERE token=?", (arg,), one=True)
+    if not tk or not owner_exists(tk["device_id"]):
         return tg_say(chat_id, "Посилання застаріло або недійсне. Візьміть нове в панелі.")
-    if q("SELECT COUNT(*) c FROM tg_links WHERE device_id=?", (row["id"],), one=True)["c"] >= TG_MAX_CHATS and \
-            not q("SELECT 1 FROM tg_links WHERE device_id=? AND chat_id=?", (row["id"], chat_id), one=True):
-        return tg_say(chat_id, "До цієї плати вже підключено максимум чатів (%d)." % TG_MAX_CHATS)
+    oid = tk["device_id"]
+    limit = TG_MAX_CHATS if oid > 0 else 200
+    if q("SELECT COUNT(*) c FROM tg_links WHERE device_id=?", (oid,), one=True)["c"] >= limit and \
+            not q("SELECT 1 FROM tg_links WHERE device_id=? AND chat_id=?", (oid, chat_id), one=True):
+        return tg_say(chat_id, "Підключено максимум чатів (%d)." % limit)
     kind = "private" if ctype == "private" else "group"
     title = str(chat.get("title") or chat.get("username") or chat.get("first_name") or "")[:60]
     q("INSERT INTO tg_links(device_id, chat_id, kind, title, created_at) VALUES(?,?,?,?,?) "
-      "ON CONFLICT(device_id, chat_id) DO UPDATE SET kind=excluded.kind, title=excluded.title", (row["id"], chat_id, kind, title, now()))
-    audit("telegram", f"link device {row['id']} chat {kind}")
-    tg_say(chat_id, "✅ Підключено: %s. Графіки відключень надходитимуть сюди." % (row["name"] or row["mac"]))
+      "ON CONFLICT(device_id, chat_id) DO UPDATE SET kind=excluded.kind, title=excluded.title", (oid, chat_id, kind, title, now()))
+    audit("telegram", f"link {'device' if oid > 0 else 'group'} {oid} chat {kind}")
+    tg_say(chat_id, "✅ Підключено: %s. Графіки відключень надходитимуть сюди." % owner_label(oid))
 
 
 def tg_loop():
@@ -664,7 +692,9 @@ def tg_dispatch_link(chat_id, state, days, fetched_at, region, group, cfgs, att_
 
 
 def tg_server_links():
-    """Усі чати плат у режимі «сервер», для яких є графік: (id_плати, налаштування, регіон, група, кеш, оголошення, chat_id)."""
+    """Усі чати, яким сервер надсилає графіки: плати в режимі «сервер» і підписки на групи без плат.
+    Елемент: (власник, налаштування, регіон, група, кеш, оголошення, chat_id, power, свіжість_звіту)."""
+    t = now()
     for dev in q("SELECT id, settings, power, last_seen FROM devices"):
         if tg_sender_mode(dev["id"]) != "server":
             continue
@@ -676,13 +706,22 @@ def tg_server_links():
         if not (isinstance(region, str) and isinstance(group, str) and region != "off"
                 and SCHED_RE_REGION.match(region) and SCHED_RE_GROUP.match(group)):
             continue
+        fresh = bool(dev["last_seen"] and t - dev["last_seen"] <= CFG["online_after"] and dev["power"] in (0, 1))
         links = q("SELECT chat_id FROM tg_links WHERE device_id=?", (dev["id"],))
         c = q("SELECT fetched_at, days FROM sched_cache WHERE region=? AND grp=?", (region, group), one=True)
         if not links or not c:
             continue
         rg = q("SELECT attention FROM sched_regions WHERE region=?", (region,), one=True)
         for l in links:
-            yield dev, cfgs, region, group, c, (rg["attention"] if rg else "") or "", l["chat_id"]
+            yield dev["id"], cfgs, region, group, c, (rg["attention"] if rg else "") or "", l["chat_id"], dev["power"], fresh
+    for g in q("SELECT id, region, grp FROM tg_gowners"):
+        links = q("SELECT chat_id FROM tg_links WHERE device_id=?", (-g["id"],))
+        c = q("SELECT fetched_at, days FROM sched_cache WHERE region=? AND grp=?", (g["region"], g["grp"]), one=True)
+        if not links or not c:
+            continue
+        rg = q("SELECT attention FROM sched_regions WHERE region=?", (g["region"],), one=True)
+        for l in links:
+            yield -g["id"], {}, g["region"], g["grp"], c, (rg["attention"] if rg else "") or "", l["chat_id"], None, True
 
 
 def tg_load_state(device_id, chat_id):
@@ -704,14 +743,14 @@ def tg_dispatch():
         return
     with TG_LOCK:
         t = now()
-        for dev, cfgs, region, group, c, att, chat in tg_server_links():
+        for oid, cfgs, region, group, c, att, chat, power, fresh in tg_server_links():
             try:
-                ns = tg_dispatch_link(chat, tg_load_state(dev["id"], chat), json.loads(c["days"]), c["fetched_at"], region, group, cfgs, att, t)
+                ns = tg_dispatch_link(chat, tg_load_state(oid, chat), json.loads(c["days"]), c["fetched_at"], region, group, cfgs, att, t)
             except Exception as e:
                 sys.stderr.write("tg_dispatch: %s\n" % e.__class__.__name__)
                 continue
             if ns is not None:
-                tg_save_state(dev["id"], chat, ns)
+                tg_save_state(oid, chat, ns)
 
 
 def tg_remind():
@@ -722,9 +761,9 @@ def tg_remind():
     ttl = int(CFG["remind_delete_min"]) * 60
     with TG_LOCK:
         t = now()
-        for dev, cfgs, region, group, c, att, chat in tg_server_links():
+        for oid, cfgs, region, group, c, att, chat, power, fresh in tg_server_links():
             try:
-                state = tg_load_state(dev["id"], chat)
+                state = tg_load_state(oid, chat)
                 changed = False
                 rest = []
                 for mid_, at in state.get("del", []):          # видаляємо нагадування, яким вийшов термін
@@ -739,9 +778,8 @@ def tg_remind():
                 if rest != state.get("del", []):
                     state["del"] = rest
                     changed = True
-                fresh = dev["last_seen"] and t - dev["last_seen"] <= CFG["online_after"] and dev["power"] in (0, 1)
-                if fresh:
-                    for kind, ts, m in schedmsg.reminders(t, json.loads(c["days"]), dev["power"] == 1, window,
+                if fresh:          # для групи без плати стан світла невідомий: лише нагадування про початок відключення
+                    for kind, ts, m in schedmsg.reminders(t, json.loads(c["days"]), None if power is None else power == 1, window,
                                                           state.get("remind_start", 0), state.get("remind_restore", 0)):
                         key = "remind_start" if kind == "start" else "remind_restore"
                         try:
@@ -760,7 +798,7 @@ def tg_remind():
                             state.setdefault("del", []).append([new_id, t + ttl])
                         changed = True
                 if changed:
-                    tg_save_state(dev["id"], chat, state)
+                    tg_save_state(oid, chat, state)
             except Exception as e:
                 sys.stderr.write("tg_remind: %s\n" % e.__class__.__name__)
 
@@ -787,15 +825,16 @@ def tg_info(device_id):
             st = {}
         chats.append({"chat_id": r["chat_id"], "kind": r["kind"], "title": r["title"], "created_at": r["created_at"],
                       "last_ok": st.get("last_ok"), "last_error": st.get("last_error", "")})
-    dev = q("SELECT settings FROM devices WHERE id=?", (device_id,), one=True)
+    dev = q("SELECT settings FROM devices WHERE id=?", (device_id,), one=True) if device_id > 0 else None
     try:
-        board_has = "schedule_sender" in json.loads(dev["settings"] or "{}")
+        board_has = bool(dev) and "schedule_sender" in json.loads(dev["settings"] or "{}")
     except (ValueError, TypeError):
         board_has = False
     return {"configured": bool(CFG.get("telegram_bot_token")), "bot": bot,
             "private_link": "https://t.me/%s?start=%s" % (bot, tok) if bot else "",
             "group_link": "https://t.me/%s?startgroup=%s" % (bot, tok) if bot else "",
-            "chats": chats, "sender": tg_sender_mode(device_id), "board_has_sender": board_has}
+            "chats": chats, "sender": tg_sender_mode(device_id) if device_id > 0 else "server", "board_has_sender": board_has,
+            "is_group": device_id < 0, "label": owner_label(device_id)}
 
 
 # ----------------------------------------------------------------------------- базовий обробник
@@ -1034,7 +1073,7 @@ class PanelHandler(Base):
             if not self.need_auth():
                 return
             did = parse_qs(u.query).get("device", [""])[0]
-            if not did.isdigit() or not q("SELECT 1 FROM devices WHERE id=?", (int(did),), one=True):
+            if not re.match(r"^-?\d{1,9}$", did) or not owner_exists(int(did)):
                 return self.send(404, {"error": "плату не знайдено"})
             return self.send(200, tg_info(int(did)))
         self.send(404, {"error": "not found"})
@@ -1172,7 +1211,7 @@ class PanelHandler(Base):
         if not self.need_auth(True):
             return
         d = self.read_json()
-        if not isinstance(d.get("device"), int) or not q("SELECT 1 FROM devices WHERE id=?", (d["device"],), one=True):
+        if not isinstance(d.get("device"), int) or not owner_exists(d["device"]):
             return self.send(400, {"error": "device"})
         q("DELETE FROM tg_tokens WHERE device_id=?", (d["device"],))
         audit("panel", f"telegram newlink device {d['device']}")
@@ -1184,7 +1223,7 @@ class PanelHandler(Base):
             return
         d = self.read_json()
         did, mode = d.get("device"), d.get("sender")
-        if not isinstance(did, int) or mode not in ("board", "server"):
+        if not isinstance(did, int) or did <= 0 or mode not in ("board", "server"):
             return self.send(400, {"error": "device/sender"})
         dev = q("SELECT settings FROM devices WHERE id=?", (did,), one=True)
         if not dev:
@@ -1217,12 +1256,17 @@ class PanelHandler(Base):
             return self.send(404, {"error": "чат не підключено"})
         if not rate_hit("tg-test", 20, 600):
             return self.send(429, {"error": "забагато тестів, зачекайте кілька хвилин"})
-        dev = q("SELECT settings FROM devices WHERE id=?", (did,), one=True)
-        try:
-            cfgs = json.loads(dev["settings"] or "{}")
-        except (ValueError, TypeError):
+        if did > 0:
+            dev = q("SELECT settings FROM devices WHERE id=?", (did,), one=True)
+            try:
+                cfgs = json.loads(dev["settings"] or "{}")
+            except (ValueError, TypeError):
+                cfgs = {}
+            region, group = cfgs.get("outage_region"), cfgs.get("outage_group")
+        else:
             cfgs = {}
-        region, group = cfgs.get("outage_region"), cfgs.get("outage_group")
+            g = q("SELECT region, grp FROM tg_gowners WHERE id=?", (-did,), one=True)
+            region, group = (g["region"], g["grp"]) if g else (None, None)
         c = q("SELECT fetched_at, days FROM sched_cache WHERE region=? AND grp=?", (region, group), one=True)
         if not c:
             return self.send(400, {"error": "для цієї плати ще немає графіка (регіон/черга не задані або не завантажено)"})

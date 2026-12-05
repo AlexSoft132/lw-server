@@ -376,6 +376,51 @@ c = S.q("SELECT args FROM commands WHERE device_id=? AND type='set' AND args LIK
 check(c is not None and json.loads(c["args"]) == {"key": "schedule_sender", "value": "server"}, "для нової прошивки в чергу додається команда schedule_sender")
 check(S.validate_command("set", {"key": "schedule_sender", "value": "x"})[1] is not None and S.validate_command("set", {"key": "schedule_sender", "value": "board"})[1] is None, "перевірка значення schedule_sender")
 
+
+# --- підписка на графік без плати
+S.CFG["telegram_bot_token"] = "123456:TESTTOKEN"
+S.tg_call = fake_tg
+check(PAN("POST", "/admin/api/schedules/add", {"region": "lviv", "group": "GPV1.1"}, headers=CS, jar=jar)[0] == 200, "група без плати додана")
+r = PAN("GET", "/admin/api/schedules", jar=jar)[1]
+gg = [x for x in r["groups"] if x["region"] == "lviv" and x["group"] == "GPV1.1"][0]
+owner = gg["owner"]
+check(owner < 0 and gg["chats"] == 0, "група має власника-підписку (від'ємний номер)")
+info = PAN("GET", "/admin/api/telegram?device=%d" % owner, jar=jar)[1]
+gt = info["private_link"].split("start=")[1]
+check(info["is_group"] and info["label"].endswith("черга 1.1"), "посилання підписки на групу")
+check(PAN("GET", "/admin/api/telegram?device=-99999", jar=jar)[0] == 404, "невідомий власник")
+S.tg_handle({"chat": {"id": -1009990001, "type": "supergroup", "title": "Двір"}, "text": "/start " + gt})
+check(S.q("SELECT COUNT(*) c FROM tg_links WHERE device_id=?", (owner,), one=True)["c"] == 1 and "Підключено" in sent[-1][1]["text"] and "черга 1.1" in sent[-1][1]["text"], "група Telegram підписується на графік без плати")
+check(PAN("POST", "/admin/api/telegram/sender", {"device": owner, "sender": "server"}, headers=CS, jar=jar)[0] == 400, "перемикач відправника для підписки недоступний")
+# якщо прибрати групу зі списку, підписка лишається відстежуваною
+PAN("POST", "/admin/api/schedules/delete", {"region": "lviv", "group": "GPV1.1"}, headers=CS, jar=jar)
+check(("lviv", "GPV1.1") in S.sched_tracked(), "група з підписниками лишається в списку")
+S.sched_refresh()
+SAMPLE["fact"]["data"]["1796421600"]["GPV1.1"] = _hours(h11="no", h12="no")
+SAMPLE["fact"]["data"]["1796508000"]["GPV1.1"] = _hours()
+S.sched_refresh()
+T = {"v": D0 + 9 * 3600 + 20 * 60}
+S.now = lambda: T["v"]
+try:
+    sent.clear(); S.tg_dispatch()
+    check(sent == [], "перший запуск підписки тільки запамʼятовує графік")
+    SAMPLE["fact"]["data"]["1796421600"]["GPV1.1"] = _hours(h11="no", h13="no")
+    S.sched_refresh(); sent.clear(); S.tg_dispatch()
+    sm = [x for x in sent if x[0] == "sendMessage"]
+    check(len(sm) == 1 and sm[0][1]["chat_id"] == -1009990001 and "<s>🕐 10:00 - 12:00" in sm[0][1]["text"] or "<s>🕐 11:00 - 12:00" in sm[0][1]["text"], "зміна графіка надходить у групу без плати")
+    T["v"] = D0 + 9 * 3600 + 50 * 60
+    sent.clear(); S.tg_remind()
+    sm = [x for x in sent if x[0] == "sendMessage" and x[1]["chat_id"] == -1009990001]
+    check(len(sm) == 1 and "Через 10 хв планове відключення" in sm[0][1]["text"] and "10:00 - 11:00" in sm[0][1]["text"], "нагадування про відключення для групи без плати")
+    T["v"] = D0 + 11 * 3600 + 45 * 60
+    sent.clear(); S.tg_remind()
+    check([x for x in sent if x[0] == "sendMessage" and x[1]["chat_id"] == -1009990001 and "з'явитись світло" in x[1]["text"]] == [], "нагадування про світло для групи без плати не надсилається")
+    code, r = PAN("POST", "/admin/api/telegram/test", {"device": owner, "chat_id": -1009990001}, headers=CS, jar=jar)
+    check(code == 200, "тест у групу без плати")
+finally:
+    S.now = _real_now
+check(PAN("POST", "/admin/api/telegram/unlink", {"device": owner, "chat_id": -1009990001}, headers=CS, jar=jar)[0] == 200 and ("lviv", "GPV1.1") not in S.sched_tracked(), "після відʼєднання остання підписка зникає разом із групою")
+
 # --- забути плату
 check(PAN("POST", "/admin/api/device", {"id": did, "action": "forget"}, headers=CS, jar=jar)[0] == 200, "плату видалено")
 check(API("POST", "/v1/heartbeat", {}, headers=H)[0] == 401, "після видалення старий токен недійсний")

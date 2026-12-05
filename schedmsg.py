@@ -348,7 +348,7 @@ def reminders(now, days, power_on, window, done_start, done_restore):
     mid = kyiv_midnight(now)
     cur = min(95, max(0, (now - mid) // 1800))
     out = []
-    if power_on:
+    if power_on is None or power_on:       # None: стан світла невідомий (підписка на групу без плати): лише про початок відключення
         n = next_outage(tl, cur)
         if n:
             st = mid + n[0] * 1800
