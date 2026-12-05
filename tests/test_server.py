@@ -456,6 +456,19 @@ check(S.q("SELECT kind FROM tg_links WHERE device_id=? AND chat_id=?", (did, cha
       and any(x[0] == "deleteMessage" and x[1]["message_id"] == 55 for x in sent), "команда /start у каналі підключає його і прибирає службовий допис")
 S.tg_call = fake_tg
 
+
+# --- ID каналу з пересланого допису
+sent.clear()
+S.tg_handle({"chat": {"id": 404, "type": "private"}, "forward_origin": {"type": "channel", "chat": {"id": -1007770001, "title": "Мій канал", "type": "channel"}, "message_id": 5}, "text": "Світло є"})
+check(sent and sent[-1][1]["chat_id"] == 404 and "-1007770001" in sent[-1][1]["text"] and "Мій канал" in sent[-1][1]["text"], "переслане з каналу: бот показує ID")
+S.tg_handle({"chat": {"id": 404, "type": "private"}, "forward_from_chat": {"id": -1007770002, "title": "Старий формат", "type": "channel"}})
+check("-1007770002" in sent[-1][1]["text"], "старий формат forward_from_chat теж підтримується")
+S.tg_handle({"chat": {"id": 404, "type": "private"}, "forward_origin": {"type": "hidden_user", "sender_user_name": "x"}, "text": "привіт"})
+check("прихований" in sent[-1][1]["text"], "автор прихований: бот пояснює")
+n = len(sent)
+S.tg_handle({"chat": {"id": -1001, "type": "supergroup"}, "forward_origin": {"type": "channel", "chat": {"id": -1007770003, "title": "X"}}})
+check(len(sent) == n, "у групах переслані допис не обробляється")
+
 # --- забути плату
 check(PAN("POST", "/admin/api/device", {"id": did, "action": "forget"}, headers=CS, jar=jar)[0] == 200, "плату видалено")
 check(API("POST", "/v1/heartbeat", {}, headers=H)[0] == 401, "після видалення старий токен недійсний")

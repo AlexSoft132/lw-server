@@ -560,7 +560,17 @@ def tg_handle(msg):
     chat = msg.get("chat") or {}
     chat_id, ctype = chat.get("id"), chat.get("type")
     text = (msg.get("text") or "").strip()
-    if not isinstance(chat_id, int) or not text.startswith("/"):
+    if not isinstance(chat_id, int):
+        return
+    # Переслане повідомлення з каналу/групи: показуємо ID того чату (зручно, щоб підключити канал за ID)
+    fo = msg.get("forward_origin") if isinstance(msg.get("forward_origin"), dict) else {}
+    src = fo.get("chat") if isinstance(fo.get("chat"), dict) else (msg.get("forward_from_chat") if isinstance(msg.get("forward_from_chat"), dict) else None)
+    if src and isinstance(src.get("id"), int) and ctype == "private":
+        who = str(src.get("title") or src.get("username") or "")[:60]
+        return tg_say(chat_id, "ID чату «%s»: %d\nВставте його в панелі у полі «Канал або чат за іменем». Бот має бути адміністратором цього каналу." % (who, src["id"]))
+    if ctype == "private" and (msg.get("forward_origin") or msg.get("forward_from") or msg.get("forward_sender_name")) and not text.startswith("/"):
+        return tg_say(chat_id, "З цього пересланого повідомлення ID чату дізнатися не можна (автор прихований). Перешліть допис із самого каналу.")
+    if not text.startswith("/"):
         return
     parts = text.split(None, 1)
     cmd = parts[0].split("@")[0].lower()
@@ -571,7 +581,7 @@ def tg_handle(msg):
         return
     if not arg:
         return tg_say(chat_id, "Light Watcher. Щоб підключити плату, відкрийте посилання підключення з панелі або зі сторінки плати.\n"
-                               "Chat ID цього чату: %d" % chat_id)
+                               "Chat ID цього чату: %d\nЩоб дізнатися ID каналу, перешліть сюди будь-який допис із нього." % chat_id)
     if not TG_TOKEN_RE.match(arg):
         return tg_say(chat_id, "Некоректне посилання підключення.")
     if not rate_hit("tg-bind:%d" % chat_id, 10, 600):
