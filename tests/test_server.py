@@ -421,6 +421,41 @@ finally:
     S.now = _real_now
 check(PAN("POST", "/admin/api/telegram/unlink", {"device": owner, "chat_id": -1009990001}, headers=CS, jar=jar)[0] == 200 and ("lviv", "GPV1.1") not in S.sched_tracked(), "після відʼєднання остання підписка зникає разом із групою")
 
+
+# --- канал
+chan = {"id": -1005550001, "type": "channel", "title": "Світло"}
+member = {"status": "administrator", "can_post_messages": True}
+def fake_chan(method, params=None, timeout=35):
+    sent.append((method, params))
+    if method == "getChat":
+        if params["chat_id"] == "@nobot": raise S.TgError("Telegram 400: chat not found", 400)
+        return chan
+    if method == "getMe": return {"id": 777, "username": "TestBot"}
+    if method == "getChatMember": return member
+    if method == "sendMessage": mids[0] += 1; return {"message_id": mids[0]}
+    return {}
+S.tg_call = fake_chan
+S.TG_STATE["id"] = 777
+check(PAN("POST", "/admin/api/telegram/addchat", {"device": did, "chat": "@light"}, jar=jar)[0] == 403, "підключення каналу без CSRF відхиляється")
+check(PAN("POST", "/admin/api/telegram/addchat", {"device": did, "chat": "ё!"}, headers=CS, jar=jar)[0] == 400, "некоректне імʼя каналу")
+code, r = PAN("POST", "/admin/api/telegram/addchat", {"device": did, "chat": "@nobot"}, headers=CS, jar=jar)
+check(code == 400 and "бот не бачить" in r["error"], "канал, якого бот не бачить")
+member = {"status": "member"}
+code, r = PAN("POST", "/admin/api/telegram/addchat", {"device": did, "chat": "@light"}, headers=CS, jar=jar)
+check(code == 400 and "адміністратором" in r["error"], "бот у каналі не адміністратор: відмова з підказкою")
+member = {"status": "administrator", "can_post_messages": False}
+check(PAN("POST", "/admin/api/telegram/addchat", {"device": did, "chat": "@light"}, headers=CS, jar=jar)[0] == 400, "адміністратор без права публікації")
+member = {"status": "administrator", "can_post_messages": True}
+code, r = PAN("POST", "/admin/api/telegram/addchat", {"device": did, "chat": "@light"}, headers=CS, jar=jar)
+check(code == 200 and any(c["kind"] == "channel" and c["chat_id"] == -1005550001 for c in r["chats"]), "канал підключається за іменем")
+# команда прямо в каналі (channel_post)
+tk = PAN("GET", "/admin/api/telegram?device=%d" % did, jar=jar)[1]["private_link"].split("start=")[1]
+chan2 = -1005550002
+S.tg_handle({"chat": {"id": chan2, "type": "channel", "title": "Канал 2"}, "message_id": 55, "text": "/start " + tk})
+check(S.q("SELECT kind FROM tg_links WHERE device_id=? AND chat_id=?", (did, chan2), one=True)["kind"] == "channel"
+      and any(x[0] == "deleteMessage" and x[1]["message_id"] == 55 for x in sent), "команда /start у каналі підключає його і прибирає службовий допис")
+S.tg_call = fake_tg
+
 # --- забути плату
 check(PAN("POST", "/admin/api/device", {"id": did, "action": "forget"}, headers=CS, jar=jar)[0] == 200, "плату видалено")
 check(API("POST", "/v1/heartbeat", {}, headers=H)[0] == 401, "після видалення старий токен недійсний")

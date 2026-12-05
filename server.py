@@ -483,7 +483,7 @@ def sched_list():
 # Людина відкриває посилання t.me/<бот>?start=<токен плати> і натискає Start: чат привʼязується до плати без введення кодів.
 TG_MAX_CHATS = 5
 TG_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
-TG_STATE = {"username": ""}
+TG_STATE = {"username": "", "id": None}
 
 
 class TgError(RuntimeError):
@@ -584,10 +584,15 @@ def tg_handle(msg):
     if q("SELECT COUNT(*) c FROM tg_links WHERE device_id=?", (oid,), one=True)["c"] >= limit and \
             not q("SELECT 1 FROM tg_links WHERE device_id=? AND chat_id=?", (oid, chat_id), one=True):
         return tg_say(chat_id, "Підключено максимум чатів (%d)." % limit)
-    kind = "private" if ctype == "private" else "group"
+    kind = "private" if ctype == "private" else ("channel" if ctype == "channel" else "group")
     title = str(chat.get("title") or chat.get("username") or chat.get("first_name") or "")[:60]
     q("INSERT INTO tg_links(device_id, chat_id, kind, title, created_at) VALUES(?,?,?,?,?) "
       "ON CONFLICT(device_id, chat_id) DO UPDATE SET kind=excluded.kind, title=excluded.title", (oid, chat_id, kind, title, now()))
+    if kind == "channel" and isinstance(msg.get("message_id"), int):      # службову команду з каналу прибираємо
+        try:
+            tg_call("deleteMessage", {"chat_id": chat_id, "message_id": msg["message_id"]})
+        except TgError:
+            pass
     audit("telegram", f"link {'device' if oid > 0 else 'group'} {oid} chat {kind}")
     tg_say(chat_id, "✅ Підключено: %s. Графіки відключень надходитимуть сюди." % owner_label(oid))
 
@@ -599,13 +604,16 @@ def tg_loop():
     while True:
         try:
             if not TG_STATE["username"]:
-                TG_STATE["username"] = str(tg_call("getMe").get("username") or "")
+                me = tg_call("getMe")
+                TG_STATE["username"] = str(me.get("username") or "")
+                TG_STATE["id"] = me.get("id")
                 sys.stderr.write("Telegram-бот: @%s\n" % TG_STATE["username"])
-            for u in tg_call("getUpdates", {"offset": offset, "timeout": 25, "allowed_updates": ["message"]}, timeout=40):
+            for u in tg_call("getUpdates", {"offset": offset, "timeout": 25, "allowed_updates": ["message", "channel_post"]}, timeout=40):
                 offset = max(offset, u.get("update_id", 0) + 1)
-                if isinstance(u.get("message"), dict):
+                m_ = u.get("message") if isinstance(u.get("message"), dict) else u.get("channel_post")
+                if isinstance(m_, dict):
                     try:
-                        tg_handle(u["message"])
+                        tg_handle(m_)
                     except Exception as e:
                         sys.stderr.write("tg_handle: %s\n" % e.__class__.__name__)
         except Exception as e:
@@ -1101,6 +1109,8 @@ class PanelHandler(Base):
                 return self.firmware_delete()
             if u.path == "/admin/api/telegram/unlink":
                 return self.tg_unlink()
+            if u.path == "/admin/api/telegram/addchat":
+                return self.tg_addchat()
             if u.path == "/admin/api/telegram/newlink":
                 return self.tg_newlink()
             if u.path == "/admin/api/telegram/sender":
@@ -1216,6 +1226,41 @@ class PanelHandler(Base):
         q("DELETE FROM tg_tokens WHERE device_id=?", (d["device"],))
         audit("panel", f"telegram newlink device {d['device']}")
         self.send(200, tg_info(d["device"]))
+
+    def tg_addchat(self):
+        """Підключає чат за @іменем або числовим ID (потрібно для каналів): бот має бути адміністратором."""
+        if not self.need_auth(True):
+            return
+        d = self.read_json()
+        oid, chat = d.get("device"), str(d.get("chat", "")).strip()
+        if not isinstance(oid, int) or not owner_exists(oid):
+            return self.send(400, {"error": "device"})
+        if not re.match(r"^(@[A-Za-z][A-Za-z0-9_]{3,31}|-?\d{5,18})$", chat):
+            return self.send(400, {"error": "вкажіть @імʼя каналу (публічний) або числовий ID (-100…)"})
+        if not rate_hit("tg-addchat", 20, 600):
+            return self.send(429, {"error": "забагато спроб, зачекайте кілька хвилин"})
+        if q("SELECT COUNT(*) c FROM tg_links WHERE device_id=?", (oid,), one=True)["c"] >= (TG_MAX_CHATS if oid > 0 else 200):
+            return self.send(400, {"error": "підключено максимум чатів"})
+        try:
+            info = tg_call("getChat", {"chat_id": chat})
+            if not TG_STATE.get("id"):
+                TG_STATE["id"] = tg_call("getMe").get("id")
+            mem = tg_call("getChatMember", {"chat_id": info["id"], "user_id": TG_STATE["id"]})
+        except TgError as e:
+            return self.send(400, {"error": "бот не бачить цей чат: додайте його і зробіть адміністратором (%s)" % e})
+        ctype = info.get("type")
+        if ctype == "private" or not isinstance(info.get("id"), int):
+            return self.send(400, {"error": "для особистого чату використовуйте посилання"})
+        if mem.get("status") not in ("administrator", "creator", "member"):
+            return self.send(400, {"error": "бот не є учасником цього чату"})
+        if ctype == "channel" and (mem.get("status") != "administrator" or mem.get("can_post_messages") is False):
+            return self.send(400, {"error": "зробіть бота адміністратором каналу з правом публікувати повідомлення (і видаляти, для режиму заміни)"})
+        kind = "channel" if ctype == "channel" else "group"
+        title = str(info.get("title") or info.get("username") or "")[:60]
+        q("INSERT INTO tg_links(device_id, chat_id, kind, title, created_at) VALUES(?,?,?,?,?) "
+          "ON CONFLICT(device_id, chat_id) DO UPDATE SET kind=excluded.kind, title=excluded.title", (oid, info["id"], kind, title, now()))
+        audit("panel", f"telegram addchat {oid} {kind}")
+        self.send(200, tg_info(oid))
 
     def tg_set_sender(self):
         """Хто надсилає графіки в Telegram: server (цей сервер) або board (сама плата)."""

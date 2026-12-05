@@ -427,11 +427,17 @@ th{color:var(--mut);font-weight:600;font-size:12px}.tw{overflow-x:auto}
     linkRow(box, 'Посилання для особистого чату', j.private_link);
     linkRow(box, 'Посилання для групи (бот додається в групу)', j.group_link);
     box.appendChild(el('div', 'Людина відкриває посилання й натискає Start, і чат підключається до цієї плати.', 'mut'));
+    box.appendChild(el('h3', 'Канал або чат за іменем'));
+    box.appendChild(el('div', 'Для каналу посилання не підходить: додайте бота адміністратором каналу (право «Публікація повідомлень», для режиму заміни ще «Видалення повідомлень»), потім вкажіть @імʼя публічного каналу або числовий ID (-100…).', 'note'));
+    var ar = el('div', null, 'row'); ar.style.marginTop = '6px';
+    var ai = el('input'); ai.placeholder = '@my_channel або -1001234567890'; ai.style.flex = '1';
+    var ab = el('button', 'Підключити', 'sec'); ab.onclick = function () { ab.disabled = true; msg('tgmsg', 'Перевіряю…'); api('POST', '/admin/api/telegram/addchat', { device: tgDev.id, chat: ai.value.trim() }).then(function (x) { msg('tgmsg', 'Підключено'); renderTg(x); }).catch(function (e) { msg('tgmsg', e.message, true); }).then(function () { ab.disabled = false; }); };
+    ar.appendChild(ai); ar.appendChild(ab); box.appendChild(ar);
     box.appendChild(el('h3', 'Підключені чати'));
     if (!j.chats.length) box.appendChild(el('div', 'Поки немає', 'mut'));
     j.chats.forEach(function (c) {
       var wrap = el('div'); wrap.style.marginBottom = '8px';
-      var r = el('div', null, 'row'); r.style.marginBottom = '2px'; r.appendChild(el('span', (c.kind === 'private' ? 'Особистий' : 'Група') + ': ' + (c.title || c.chat_id) + ' (' + c.chat_id + ')'));
+      var r = el('div', null, 'row'); r.style.marginBottom = '2px'; r.appendChild(el('span', (c.kind === 'private' ? 'Особистий' : c.kind === 'channel' ? 'Канал' : 'Група') + ': ' + (c.title || c.chat_id) + ' (' + c.chat_id + ')'));
       var t = el('button', 'Тест', 'sec'); t.onclick = function () { t.disabled = true; msg('tgmsg', 'Надсилаю тест…'); api('POST', '/admin/api/telegram/test', { device: tgDev.id, chat_id: c.chat_id }).then(function () { msg('tgmsg', 'Тест надіслано'); }).catch(function (e) { msg('tgmsg', e.message, true); }).then(function () { t.disabled = false; }); };
       var b = el('button', 'Відʼєднати', 'sec'); b.onclick = function () { if (confirm('Відʼєднати цей чат?')) api('POST', '/admin/api/telegram/unlink', { device: tgDev.id, chat_id: c.chat_id }).then(loadTg).catch(function (e) { msg('tgmsg', e.message, true); }); };
       r.appendChild(t); r.appendChild(b); wrap.appendChild(r);
