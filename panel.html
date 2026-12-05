@@ -43,7 +43,7 @@ th{color:var(--mut);font-weight:600;font-size:12px}.tw{overflow-x:auto}
 
 <div id="app" hidden>
   <div class="row"><h1 style="margin:0;flex:1">Light Watcher: плати</h1><span id="sum" class="mut"></span><button class="sec" id="logout">Вийти</button></div>
-  <div id="tabs"><button id="tb_boards" class="on">Плати</button><button id="tb_sched">Графіки</button></div>
+  <div id="tabs"><button id="tb_boards" class="on">Плати</button><button id="tb_sched">Графіки</button><button id="tb_tg">Telegram</button></div>
 
 <div id="tab_boards">
   <div class="card">
@@ -93,26 +93,36 @@ th{color:var(--mut);font-weight:600;font-size:12px}.tw{overflow-x:auto}
 </div>
 
 <div id="tab_sched" hidden>
-  <div class="card">
-    <h2>Додати групу вручну</h2>
-    <div class="row">
-      <select id="sg_region"></select>
-      <input id="sg_rcustom" placeholder="kyiv-region, oe/&lt;ім’я&gt; або vn/&lt;ім’я&gt;" size="26" hidden>
-      <select id="sg_group"></select>
-      <button id="sg_add">Додати</button>
-      <button class="sec" id="sg_refresh">Оновити всі зараз</button>
-    </div>
-    <div class="mut">Сервер сам завантажує графіки для груп, які вказані на платах, і для доданих тут. Додайте групу, де ще немає ваших плат, щоб графік уже був на сервері.</div>
+<div class="card tw">
+    <div class="row"><h2 style="flex:1;margin:0">Групи плат</h2><span id="sg_sum" class="mut"></span><button class="sec" id="sg_refresh">Оновити всі зараз</button></div>
     <div id="sg_msg" class="msg"></div>
-  </div>
-  <div class="card tw">
-    <h2>Групи</h2>
-    <table><thead><tr><th>Регіон</th><th>Черга</th><th>Плат</th><th>Оновлено</th><th>Графік (червоне = немає світла, жовте = можливо)</th><th></th></tr></thead><tbody id="sg_rows"></tbody></table>
-    <div id="sg_empty" class="mut" hidden>Поки немає жодної групи.</div>
+    <table><thead><tr><th>Регіон</th><th>Черга</th><th>Плат</th><th>Telegram-чатів</th><th>Оновлено</th><th>Графік (червоне = немає світла, жовте = можливо)</th><th></th></tr></thead><tbody id="sg_rows"></tbody></table>
+    <div id="sg_empty" class="mut" hidden>Поки немає жодної плати з групою.</div>
   </div>
   <div class="card tw">
     <h2>Джерела даних</h2>
     <table><thead><tr><th>Регіон</th><th>Стан</th><th>Остання перевірка</th><th>Оголошення оператора</th><th></th></tr></thead><tbody id="sg_regs"></tbody></table>
+  </div>
+</div>
+<div id="tab_tg" hidden>
+  <div class="card">
+    <h2>Додати підписку на групу без плати</h2>
+    <div class="row">
+      <select id="sg_region"></select>
+      <input id="sg_rcustom" placeholder="kyiv-region, oe/&lt;ім’я&gt; або vn/&lt;ім’я&gt;" size="26" hidden>
+      <select id="sg_group"></select>
+      <button id="sg_add">Далі: підключити чат</button>
+    </div>
+    <div class="mut">Підписка для групи, де немає вашої плати: графік, закреслені години, щоденний графік, оголошення й нагадування про відключення надсилає сервер. Потім відкриється вікно з посиланням (група або особистий чат) і полем для каналу.</div>
+    <div id="tgs_msg" class="msg"></div>
+  </div>
+  <div class="card tw">
+    <div class="row"><h2 style="flex:1;margin:0">Чати, групи і канали</h2><span id="tgl_sum" class="mut"></span></div>
+    <div id="tgl_msg" class="msg"></div>
+    <table><thead><tr><th>Чат</th><th>Підписка</th><th>Район оголошень</th><th>Стан</th><th></th></tr></thead><tbody id="tgl_rows"></tbody></table>
+    <div id="tgl_empty" class="mut" hidden>Поки немає підключених чатів.</div>
+    <div class="mut" style="font-size:12px;margin-top:8px">Групу можна змінити лише для підписок без плати: група плати задається в її налаштуваннях. Район: порожньо = усі оголошення; якщо в тексті оператора названо райони й вашого серед них немає, повідомлення не надсилається. Для плат у режимі «Плата» район береться з налаштувань самої плати.</div>
+    <datalist id="dl_kyiv"><option value="Білоцерківський"><option value="Бориспільський"><option value="Броварський"><option value="Бучанський"><option value="Вишгородський"><option value="Обухівський"><option value="Фастівський"></datalist>
   </div>
 </div>
 </div>
@@ -313,13 +323,15 @@ th{color:var(--mut);font-weight:600;font-size:12px}.tw{overflow-x:auto}
   var tab = 'boards', sched = null;
   function setTab(t) {
     tab = t;
-    $('tab_boards').hidden = t !== 'boards'; $('tab_sched').hidden = t !== 'sched';
-    $('tb_boards').className = t === 'boards' ? 'on' : ''; $('tb_sched').className = t === 'sched' ? 'on' : '';
-    try { history.replaceState(null, '', t === 'sched' ? '#sched' : '#'); } catch (e) {}
+    $('tab_boards').hidden = t !== 'boards'; $('tab_sched').hidden = t !== 'sched'; $('tab_tg').hidden = t !== 'tg';
+    $('tb_boards').className = t === 'boards' ? 'on' : ''; $('tb_sched').className = t === 'sched' ? 'on' : ''; $('tb_tg').className = t === 'tg' ? 'on' : '';
+    try { history.replaceState(null, '', t === 'sched' ? '#sched' : t === 'tg' ? '#tg' : '#'); } catch (e) {}
     if (t === 'sched') loadSched();
+    if (t === 'tg') loadTgList();
   }
   $('tb_boards').onclick = function () { setTab('boards'); };
   $('tb_sched').onclick = function () { setTab('sched'); };
+  $('tb_tg').onclick = function () { setTab('tg'); };
   function hm(m) { return ('0' + Math.floor(m / 60)).slice(-2) + ':' + ('0' + (m % 60)).slice(-2); }
   function runs(slots, v) {
     var out = [], i = 0;
@@ -336,12 +348,15 @@ th{color:var(--mut);font-weight:600;font-size:12px}.tw{overflow-x:auto}
   function renderSched() {
     var names = {}; sched.regions.forEach(function (r) { names[r.region] = r.name; });
     var tb = $('sg_rows'); tb.textContent = '';
-    $('sg_empty').hidden = sched.groups.length > 0;
-    sched.groups.forEach(function (g) {
+    var shown = sched.groups.filter(function (g) { return g.boards > 0; });
+    $('sg_empty').hidden = shown.length > 0;
+    $('sg_sum').textContent = sched.totals ? 'Плат: ' + sched.totals.boards + ' · Telegram-чатів: ' + sched.totals.chats : '';
+    shown.forEach(function (g) {
       var tr = el('tr');
       var c0 = el('td'); c0.appendChild(el('div', names[g.region] || g.region)); c0.appendChild(el('div', g.region, 'mut')); tr.appendChild(c0);
       tr.appendChild(el('td', g.group.replace('GPV', '')));
-      var c2 = el('td', String(g.boards)); if (g.manual) c2.appendChild(el('div', 'додано вручну', 'mut')); tr.appendChild(c2);
+      tr.appendChild(el('td', String(g.boards)));
+      tr.appendChild(el('td', String(g.tg_chats || 0)));
       tr.appendChild(el('td', g.fetched_at ? ago(Math.max(0, Math.round(Date.now() / 1000) - g.fetched_at)) : 'ще не завантажено', g.fetched_at ? '' : 'err'));
       var c4 = el('td');
       if (!g.days.length) c4.appendChild(el('span', 'Немає даних для цієї групи', 'mut'));
@@ -360,18 +375,6 @@ th{color:var(--mut);font-weight:600;font-size:12px}.tw{overflow-x:auto}
       var c5 = el('td');
       var rf = el('button', 'Оновити', 'sec'); rf.onclick = function () { rf.disabled = true; api('POST', '/admin/api/schedules/refresh', { region: g.region }).then(loadSched).catch(function (e) { msg('sg_msg', e.message, true); rf.disabled = false; }); };
       c5.appendChild(rf);
-      c5.appendChild(document.createTextNode(' '));
-      var tgb = el('button', g.chats ? 'Telegram (' + g.chats + ')' : 'Telegram', 'sec');
-      tgb.onclick = function () { openTg({ id: g.owner, name: (names[g.region] || g.region) + ', черга ' + g.group.replace('GPV', '') }); };
-      c5.appendChild(tgb);
-      if (g.manual) {
-        c5.appendChild(document.createTextNode(' '));
-        var dl = el('button', 'Прибрати', 'sec'); dl.onclick = function () {
-          if (!confirm('Прибрати групу ' + g.group + ' (' + g.region + ') зі списку?' + (g.boards ? ' Плати з цією групою все одно лишаться в списку.' : ''))) return;
-          api('POST', '/admin/api/schedules/delete', { region: g.region, group: g.group }).then(loadSched).catch(function (e) { msg('sg_msg', e.message, true); });
-        };
-        c5.appendChild(dl);
-      }
       tr.appendChild(c5); tb.appendChild(tr);
     });
     var rb = $('sg_regs'); rb.textContent = '';
@@ -395,11 +398,11 @@ th{color:var(--mut);font-weight:600;font-size:12px}.tw{overflow-x:auto}
   }
   $('sg_add').onclick = function () {
     var region = $('sg_region').value; if (region === '__custom') region = $('sg_rcustom').value.trim();
-    if (!/^(?:(?:oe|vn)\/[A-Za-z0-9_-]{3,50}|[a-z0-9-]{2,40})$/.test(region)) return msg('sg_msg', 'Некоректний регіон', true);
-    var b = $('sg_add'); b.disabled = true; msg('sg_msg', 'Завантажую графік…');
-    api('POST', '/admin/api/schedules/add', { region: region, group: $('sg_group').value }).then(function () {
-      msg('sg_msg', 'Групу додано, графік завантажено'); loadSched();
-    }).catch(function (e) { msg('sg_msg', e.message, true); }).then(function () { b.disabled = false; });
+    if (!/^(?:(?:oe|vn)\/[A-Za-z0-9_-]{3,50}|[a-z0-9-]{2,40})$/.test(region)) return msg('tgs_msg', 'Некоректний регіон', true);
+    var b = $('sg_add'); b.disabled = true; msg('tgs_msg', 'Завантажую графік…');
+    api('POST', '/admin/api/telegram/subscription', { region: region, group: $('sg_group').value }).then(function (x) {
+      msg('tgs_msg', 'Графік завантажено'); openTg({ id: x.owner, name: x.label });
+    }).catch(function (e) { msg('tgs_msg', e.message, true); }).then(function () { b.disabled = false; });
   };
   $('sg_refresh').onclick = function () {
     var b = $('sg_refresh'); b.disabled = true; msg('sg_msg', 'Оновлюю…');
@@ -407,6 +410,59 @@ th{color:var(--mut);font-weight:600;font-size:12px}.tw{overflow-x:auto}
       .catch(function (e) { msg('sg_msg', e.message, true); }).then(function () { b.disabled = false; });
   };
   setInterval(function () { if (tab === 'sched' && !$('app').hidden) loadSched(); }, 30000);
+
+  // ---- вкладка Telegram: усі чати, групи і канали
+  var tgList = null;
+  function loadTgList() {
+    api('GET', '/admin/api/telegram/chats').then(function (j) { tgList = j; renderTgList(); }).catch(function (e) { if (/login/.test(e.message)) showLogin(); });
+  }
+  function optSel(list, cur, custom) {
+    var sel = el('select'), has = false;
+    list.forEach(function (o) { var op = el('option', o[1]); op.value = o[0]; if (o[0] === cur) { op.selected = true; has = true; } sel.appendChild(op); });
+    if (!has && cur) { var oc = el('option', custom || cur); oc.value = cur; oc.selected = true; sel.appendChild(oc); }
+    return sel;
+  }
+  function renderTgList() {
+    var tb = $('tgl_rows'); tb.textContent = '';
+    var chats = tgList.chats;
+    $('tgl_empty').hidden = chats.length > 0;
+    $('tgl_sum').textContent = 'Усього чатів: ' + chats.length;
+    chats.forEach(function (c) {
+      var tr = el('tr');
+      var c0 = el('td'); c0.appendChild(el('div', (c.kind === 'private' ? 'Особистий' : c.kind === 'channel' ? 'Канал' : 'Група') + ': ' + (c.title || c.chat_id)));
+      c0.appendChild(el('div', String(c.chat_id), 'mut')); tr.appendChild(c0);
+      var c1 = el('td'), rsel = null, gsel = null;
+      if (c.is_board) {
+        c1.appendChild(el('div', 'Плата: ' + (c.owner_label || c.owner)));
+        c1.appendChild(el('div', (c.region_name || c.region || '—') + (c.group ? ', черга ' + c.group.replace('GPV', '') : ''), 'mut'));
+        c1.appendChild(el('div', c.sender === 'server' ? 'надсилає сервер' : 'надсилає плата', 'mut'));
+      } else {
+        var regs = REGIONS.filter(function (r) { return r[0] !== 'off'; });
+        rsel = optSel(regs, c.region, c.region_name); gsel = optSel(GROUPS, c.group);
+        var rr = el('div', null, 'row'); rr.appendChild(rsel); rr.appendChild(gsel); c1.appendChild(rr);
+      }
+      tr.appendChild(c1);
+      var c2 = el('td'), di = el('input'); di.value = c.district || ''; di.placeholder = 'усі райони'; di.maxLength = 60; di.size = 18;
+      if (/^kyiv-region$/.test(c.region)) di.setAttribute('list', 'dl_kyiv');
+      c2.appendChild(di); tr.appendChild(c2);
+      var c3 = el('td');
+      if (c.last_error) c3.appendChild(el('div', 'Помилка: ' + c.last_error, 'err')); else if (c.last_ok) c3.appendChild(el('div', 'Остання відправка: ' + fmtTime(c.last_ok), 'mut')); else c3.appendChild(el('div', 'ще не надсилали', 'mut'));
+      tr.appendChild(c3);
+      var c4 = el('td');
+      var sv = el('button', 'Зберегти'); sv.onclick = function () {
+        var body = { device: c.owner, chat_id: c.chat_id, district: di.value.trim() };
+        if (rsel && (rsel.value !== c.region || gsel.value !== c.group)) { body.region = rsel.value; body.group = gsel.value; }
+        sv.disabled = true; msg('tgl_msg', body.region ? 'Перевіряю групу й завантажую графік…' : 'Зберігаю…');
+        api('POST', '/admin/api/telegram/chat', body).then(function (x) { tgList = x; renderTgList(); msg('tgl_msg', 'Збережено' + (body.region ? '. Графік для нової групи лише запамʼятовується, першого повідомлення не буде' : '')); })
+          .catch(function (e) { msg('tgl_msg', e.message, true); sv.disabled = false; });
+      };
+      var t = el('button', 'Тест', 'sec'); t.onclick = function () { t.disabled = true; msg('tgl_msg', 'Надсилаю тест…'); api('POST', '/admin/api/telegram/test', { device: c.owner, chat_id: c.chat_id }).then(function () { msg('tgl_msg', 'Тест надіслано'); }).catch(function (e) { msg('tgl_msg', e.message, true); }).then(function () { t.disabled = false; }); };
+      var u = el('button', 'Відʼєднати', 'sec'); u.onclick = function () { if (confirm('Відʼєднати чат «' + (c.title || c.chat_id) + '»?')) api('POST', '/admin/api/telegram/unlink', { device: c.owner, chat_id: c.chat_id }).then(loadTgList).catch(function (e) { msg('tgl_msg', e.message, true); }); };
+      c4.appendChild(sv); c4.appendChild(document.createTextNode(' ')); c4.appendChild(t); c4.appendChild(document.createTextNode(' ')); c4.appendChild(u); tr.appendChild(c4);
+      tb.appendChild(tr);
+    });
+  }
+  setInterval(function () { if (tab === 'tg' && !$('app').hidden && $('tgm').hidden) loadTgList(); }, 30000);
 
   // ---- підключення чатів Telegram до плати (спільний бот)
   var tgDev = null;
@@ -445,6 +501,7 @@ th{color:var(--mut);font-weight:600;font-size:12px}.tw{overflow-x:auto}
       else if (c.last_ok) wrap.appendChild(el('div', 'Остання відправка: ' + fmtTime(c.last_ok), 'mut'));
       box.appendChild(wrap);
     });
+    if (!j.is_group) {
     box.appendChild(el('h3', 'Район для оголошень оператора'));
     var dinp = el('input'); dinp.type = 'text'; dinp.maxLength = 60; dinp.value = j.district || ''; dinp.placeholder = 'усі райони'; dinp.style.width = '260px';
     if (j.region === 'kyiv-region') {
@@ -458,7 +515,8 @@ th{color:var(--mut);font-weight:600;font-size:12px}.tw{overflow-x:auto}
       api('POST', '/admin/api/telegram/district', { device: tgDev.id, district: dinp.value.trim() }).then(function (x) { msg('tgmsg', x.district ? 'Оголошення лише для району: ' + x.district : 'Надходитимуть оголошення для всіх районів'); renderTg(x); }).catch(function (e) { msg('tgmsg', e.message, true); }).then(function () { dbtn.disabled = false; });
     };
     var drow = el('div', null, 'row'); drow.appendChild(dinp); drow.appendChild(dbtn); box.appendChild(drow);
-    box.appendChild(el('div', 'Оператор пише одне повідомлення на всю область. Якщо в тексті названо райони й вашого серед них немає, повідомлення не надсилається. Якщо районів не названо або поле порожнє, надсилається завжди. Кілька районів: через кому.' + (j.is_group || j.board_has_district ? '' : ' Плата на старій прошивці: фільтр діє, коли графіки надсилає сервер.'), 'note'));
+    box.appendChild(el('div', 'Оператор пише одне повідомлення на всю область. Якщо в тексті названо райони й вашого серед них немає, повідомлення не надсилається. Якщо районів не названо або поле порожнє, надсилається завжди. Кілька районів: через кому.' + (j.board_has_district ? '' : ' Плата на старій прошивці: фільтр діє, коли графіки надсилає сервер.'), 'note'));
+    }
     if (j.is_group) {
       box.appendChild(el('h3', 'Підписка на графік без плати'));
       box.appendChild(el('div', 'Графіки, закреслені години, щоденний графік і оголошення надсилає сервер. Нагадування: лише «через N хв відключення». Нагадування про світло немає, бо без плати стан світла невідомий.', 'note'));
@@ -475,9 +533,10 @@ th{color:var(--mut);font-weight:600;font-size:12px}.tw{overflow-x:auto}
       : 'Графіки надсилає сама плата зі своїм токеном. Сервер у цей чат нічого не пише.', 'note'));
   }
   $('tgnew').onclick = function () { if (!tgDev || !confirm('Створити нове посилання? Старе перестане працювати (вже підключені чати лишаться).')) return; api('POST', '/admin/api/telegram/newlink', { device: tgDev.id }).then(renderTg).catch(function (e) { msg('tgmsg', e.message, true); }); };
-  $('tgclose').onclick = function () { $('tgm').hidden = true; };
+  $('tgclose').onclick = function () { $('tgm').hidden = true; if (tab === 'tg') loadTgList(); };
   initSchedForm();
   if (location.hash === '#sched') setTimeout(function () { setTab('sched'); }, 0);
+  if (location.hash === '#tg') setTimeout(function () { setTab('tg'); }, 0);
   boot();
 })();
 </script>

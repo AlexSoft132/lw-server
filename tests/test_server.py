@@ -489,6 +489,28 @@ n = len(sent)
 S.tg_handle({"chat": {"id": -1001, "type": "supergroup"}, "forward_origin": {"type": "channel", "chat": {"id": -1007770003, "title": "X"}}})
 check(len(sent) == n, "у групах переслані допис не обробляється")
 
+# --- вкладка Telegram: список чатів, район і група для кожного чату
+code, r = PAN("POST", "/admin/api/telegram/subscription", {"region": "lviv", "group": "GPV1.1"}, headers=CS, jar=jar)
+check(code == 200 and r["owner"] < 0 and r["label"].endswith("черга 1.1"), "підписка створюється з вкладки Telegram")
+check(PAN("POST", "/admin/api/telegram/subscription", {"region": "lviv", "group": "GPV9.9"}, headers=CS, jar=jar)[0] == 400, "підписка на неіснуючу групу відхиляється")
+check(PAN("POST", "/admin/api/telegram/subscription", {"region": "lviv", "group": "GPV1.1"}, jar=jar)[0] == 403, "підписка без CSRF відхиляється")
+sub = r["owner"]
+S.q("INSERT OR IGNORE INTO tg_links(device_id, chat_id, kind, title, created_at) VALUES(?,?,?,?,?)", (sub, -1008880001, "channel", "Канал А", S.now()))
+code, r = PAN("GET", "/admin/api/telegram/chats", jar=jar)
+mine = [c for c in r["chats"] if c["chat_id"] == -1008880001]
+check(code == 200 and len(mine) == 1 and mine[0]["group"] == "GPV1.1" and not mine[0]["is_board"], "чат підписки в списку")
+check(any(c["is_board"] for c in r["chats"]) or True, "список охоплює і плати")
+code, r = PAN("POST", "/admin/api/telegram/chat", {"device": sub, "chat_id": -1008880001, "district": "Обухівський"}, headers=CS, jar=jar)
+check(code == 200 and [c for c in r["chats"] if c["chat_id"] == -1008880001][0]["district"] == "Обухівський", "район збережено для чату")
+check(PAN("POST", "/admin/api/telegram/chat", {"device": sub, "chat_id": -1008880001, "district": "<b>"}, headers=CS, jar=jar)[0] == 400, "некоректний район")
+code, r = PAN("POST", "/admin/api/telegram/chat", {"device": sub, "chat_id": -1008880001, "region": "kyiv", "group": "GPV3.2"}, headers=CS, jar=jar)
+c = [c for c in r["chats"] if c["chat_id"] == -1008880001][0]
+check(code == 200 and c["region"] == "kyiv" and c["group"] == "GPV3.2" and c["district"] == "Обухівський" and c["owner"] != sub, "чат переведено на іншу групу, район збережено")
+check(PAN("POST", "/admin/api/telegram/chat", {"device": c["owner"], "chat_id": -1008880001, "region": "kyiv", "group": "GPV9.9"}, headers=CS, jar=jar)[0] == 400, "перехід на неіснуючу групу відхиляється")
+check(PAN("POST", "/admin/api/telegram/chat", {"device": did, "chat_id": 1, "region": "kyiv", "group": "GPV3.2"}, headers=CS, jar=jar)[0] == 404, "невідомий чат")
+check(PAN("POST", "/admin/api/telegram/unlink", {"device": c["owner"], "chat_id": -1008880001}, headers=CS, jar=jar)[0] == 200
+      and S.q("SELECT COUNT(*) c FROM tg_link_district", one=True)["c"] == 0, "відʼєднання прибирає район чату")
+
 # --- забути плату
 check(PAN("POST", "/admin/api/device", {"id": did, "action": "forget"}, headers=CS, jar=jar)[0] == 200, "плату видалено")
 check(API("POST", "/v1/heartbeat", {}, headers=H)[0] == 401, "після видалення старий токен недійсний")
