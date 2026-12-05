@@ -94,10 +94,10 @@ th{color:var(--mut);font-weight:600;font-size:12px}.tw{overflow-x:auto}
 
 <div id="tab_sched" hidden>
 <div class="card tw">
-    <div class="row"><h2 style="flex:1;margin:0">Групи плат</h2><span id="sg_sum" class="mut"></span><button class="sec" id="sg_refresh">Оновити всі зараз</button></div>
+    <div class="row"><h2 style="flex:1;margin:0">Групи (плати і Telegram-підписки)</h2><span id="sg_sum" class="mut"></span><button class="sec" id="sg_refresh">Оновити всі зараз</button></div>
     <div id="sg_msg" class="msg"></div>
     <table><thead><tr><th>Регіон</th><th>Черга</th><th>Плат</th><th>Telegram-чатів</th><th>Оновлено</th><th>Графік (червоне = немає світла, жовте = можливо)</th><th></th></tr></thead><tbody id="sg_rows"></tbody></table>
-    <div id="sg_empty" class="mut" hidden>Поки немає жодної плати з групою.</div>
+    <div id="sg_empty" class="mut" hidden>Поки немає жодної групи з платами чи підписками.</div>
   </div>
   <div class="card tw">
     <h2>Джерела даних</h2>
@@ -348,7 +348,7 @@ th{color:var(--mut);font-weight:600;font-size:12px}.tw{overflow-x:auto}
   function renderSched() {
     var names = {}; sched.regions.forEach(function (r) { names[r.region] = r.name; });
     var tb = $('sg_rows'); tb.textContent = '';
-    var shown = sched.groups.filter(function (g) { return g.boards > 0; });
+    var shown = sched.groups.filter(function (g) { return g.boards > 0 || g.tg_chats > 0; });
     $('sg_empty').hidden = shown.length > 0;
     $('sg_sum').textContent = sched.totals ? 'Плат: ' + sched.totals.boards + ' · Telegram-чатів: ' + sched.totals.chats : '';
     shown.forEach(function (g) {
