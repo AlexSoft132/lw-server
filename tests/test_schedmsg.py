@@ -115,5 +115,21 @@ check(not M.district_match("Бучанський, Обухівський рай�
 check(M.district_match("у Білоцерківського району знеструмлено", "Білоцерківський"), "відмінок «Білоцерківського»")
 check(M.district_match(OB, "Обухівський; Бучанський"), "кілька районів у налаштуванні")
 check(not M.district_match("Київська область, Обухівський район", "Київ"), "назва області не вважається районом")
+
+# --- нова доба «завтра» з'явилась, а закреслені години сьогодні мають лишитися
+def _s(*iv):
+    s = ["0"] * 48
+    for a, b in iv:
+        for i in range(a, b):
+            s[i] = "1"
+    return "".join(s)
+_old = [{"ts": D0, "slots": _s((16, 29), (36, 44))}]
+_mid = [{"ts": D0, "slots": _s((16, 29), (36, 42))}]
+_new = [{"ts": D0, "slots": _s((16, 29), (36, 42))}, {"ts": D0 + 86400, "slots": _s((31, 40))}]
+_, _st = M.detect_changes(M.new_state(), NOW, _old, "GPV4.2", "kyiv-region", "changes", True, "days", 0)
+_m, _st = M.detect_changes(_st, NOW + 60, _mid, "GPV4.2", "kyiv-region", "changes", True, "days", 0)
+check(_st["struck"][0] == [(36, 44)], "закреслена година запам'ятана")
+_m, _st = M.detect_changes(_st, NOW + 120, _new, "GPV4.2", "kyiv-region", "changes", True, "days", 0)
+check(len(_m) == 1 and "<s>🕐 18:00 - 22:00" in _m[0]["text"] and "на завтра" in _m[0]["text"], "поява завтрашньої доби не губить закреслені години сьогодні")
 print("fails =", fails)
 sys.exit(1 if fails else 0)

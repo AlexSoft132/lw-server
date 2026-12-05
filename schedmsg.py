@@ -317,7 +317,9 @@ def detect_changes(st, now, days, group, region, image_mode="weekly", replace=Tr
             img, text = compose(d0, d1, group, region, image_mode, True,
                                 nst[0] if replace and nst[0] else None, nst[1] if replace and nst[1] else None, cache_bust)
         else:
-            img, text = compose(d0, d1, group, region, new_day_image, False, cache_bust=cache_bust)
+            # З'явилась лише нова доба (змін старих немає): закреслені години сьогодні лишаються, інакше вони зникли б із повідомлення
+            img, text = compose(d0, d1, group, region, new_day_image, False,
+                                nst[0] if replace and nst[0] else None, nst[1] if replace and nst[1] else None, cache_bust)
         if text:
             out.append({"img": img, "text": text, "sched": bool(replace)})
     keep = [[0] * 48, [0] * 48]
