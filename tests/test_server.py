@@ -338,6 +338,14 @@ try:
 finally:
     S.now = _real_now
 
+# --- відправник, змінений на сторінці плати
+S.q("UPDATE commands SET status='done' WHERE device_id=? AND status IN ('pending','sent')", (did,))
+S.q("INSERT INTO tg_sender(device_id, mode) VALUES(?,'server') ON CONFLICT(device_id) DO UPDATE SET mode='server'", (did,))
+S.tg_sync_sender(did, json.dumps({"schedule_sender": "board"}))
+check(S.tg_sender_mode(did) == "board", "відправник «плата», вибраний на сторінці плати, підхоплюється сервером")
+S.tg_sync_sender(did, json.dumps({"schedule_sender": "server"}))
+check(S.tg_sender_mode(did) == "server", "і навпаки «сервер»")
+
 # --- нагадування з сервера
 S.q("UPDATE devices SET settings=?, power=1, last_seen=? WHERE id=?", (json.dumps({"outage_region": "kyiv", "outage_group": "GPV3.2", "schedule_image": "changes"}), S.now(), did))
 PAN("POST", "/admin/api/telegram/sender", {"device": did, "sender": "server"}, headers=CS, jar=jar)

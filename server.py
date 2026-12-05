@@ -647,6 +647,22 @@ def tg_send_msg(chat_id, m):
     return int(r.get("message_id", 0)) if isinstance(r, dict) else 0
 
 
+def tg_sync_sender(device_id, settings_json):
+    """Плата сама повідомляє, хто надсилає графіки (змінили на її сторінці): підхоплюємо, якщо з панелі зміна не в дорозі."""
+    try:
+        rep = json.loads(settings_json or "{}").get("schedule_sender")
+    except (ValueError, AttributeError):
+        return
+    if rep not in ("board", "server") or rep == tg_sender_mode(device_id):
+        return
+    if q("SELECT 1 FROM commands WHERE device_id=? AND type='set' AND status IN ('pending','sent') AND args LIKE ?",
+         (device_id, '%"key": "schedule_sender"%'), one=True):
+        return
+    q("INSERT INTO tg_sender(device_id, mode) VALUES(?,?) ON CONFLICT(device_id) DO UPDATE SET mode=excluded.mode", (device_id, rep))
+    q("DELETE FROM tg_state WHERE device_id=?", (device_id,))
+    audit("board", f"telegram sender device {device_id} {rep}")
+
+
 def tg_district_get(owner):
     r = q("SELECT district FROM tg_district WHERE device_id=?", (owner,), one=True)
     return r["district"] if r else ""
@@ -721,6 +737,7 @@ def tg_server_links():
     Елемент: (власник, налаштування, регіон, група, кеш, оголошення, chat_id, power, свіжість_звіту)."""
     t = now()
     for dev in q("SELECT id, settings, power, last_seen FROM devices"):
+        tg_sync_sender(dev["id"], dev["settings"])
         if tg_sender_mode(dev["id"]) != "server":
             continue
         try:
@@ -865,6 +882,8 @@ def tg_info(device_id):
     except (ValueError, TypeError):
         bcfg = {}
     board_has = "schedule_sender" in bcfg
+    if dev:
+        tg_sync_sender(device_id, dev["settings"])
     district = bcfg["outage_district"] if "outage_district" in bcfg else tg_district_get(device_id)
     return {"district": district, "board_has_district": "outage_district" in bcfg, "region": tg_owner_region(device_id, bcfg),
             "configured": bool(CFG.get("telegram_bot_token")), "bot": bot,
