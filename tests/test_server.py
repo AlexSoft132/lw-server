@@ -246,6 +246,97 @@ check(r["private_link"].split("start=")[1] != tgt and len(r["chats"]) == 1, "н�
 S.tg_handle({"chat": {"id": 888000333, "type": "private"}, "text": "/start " + tgt})
 check(S.q("SELECT COUNT(*) c FROM tg_links WHERE chat_id=888000333", one=True)["c"] == 0, "старий токен більше не працює")
 
+
+# --- розсилка графіків із сервера
+D0 = 1796421600
+_real_now = S.now
+mids = [100]
+sent.clear()
+def fake_tg(method, params=None, timeout=35):
+    sent.append((method, params))
+    if method == "sendMessage":
+        mids[0] += 1
+        return {"message_id": mids[0]}
+    return {}
+S.tg_call = fake_tg
+GRP = -1001234567890
+S.CFG["telegram_bot_token"] = "123456:TESTTOKEN"
+S.q("UPDATE devices SET settings=? WHERE id=?", (json.dumps({"outage_region": "kyiv", "outage_group": "GPV3.2", "schedule_image": "changes"}), did))
+S.q("DELETE FROM tg_links WHERE device_id=?", (did,))
+S.q("INSERT INTO tg_links(device_id, chat_id, kind, title, created_at) VALUES(?,?,?,?,?)", (did, GRP, "group", "Сусіди", 1))
+SAMPLE["fact"]["data"]["1796421600"]["GPV3.2"] = _hours(h2="no", h3="no", h20="no")
+SAMPLE["attention"] = {"text": "Увага!"}
+S.sched_refresh()
+check(PAN("POST", "/admin/api/telegram/sender", {"device": did, "sender": "server"}, jar=jar)[0] == 403, "перемикач відправника без CSRF відхиляється")
+check(PAN("POST", "/admin/api/telegram/sender", {"device": did, "sender": "x"}, headers=CS, jar=jar)[0] == 400, "некоректний відправник")
+code, r = PAN("POST", "/admin/api/telegram/sender", {"device": did, "sender": "server"}, headers=CS, jar=jar)
+check(code == 200 and r["sender"] == "server" and r["board_has_sender"] is False, "відправник «сервер» вмикається")
+S.now = lambda: D0 + 12 * 3600
+try:
+    sent.clear(); S.tg_dispatch()
+    check(sent == [], "перший запуск: тільки запамʼятовує графік і оголошення, нічого не надсилає")
+    S.tg_dispatch()
+    check(sent == [], "без змін тиша")
+    SAMPLE["fact"]["data"]["1796421600"]["GPV3.2"] = _hours(h3="no", h4="no", h20="no")
+    S.sched_refresh(); S.tg_dispatch()
+    sm = [x for x in sent if x[0] == "sendMessage"]
+    check(len(sm) == 1 and sm[0][1]["chat_id"] == GRP and sm[0][1]["parse_mode"] == "HTML" and "<s>🕐 01:00 - 03:00" in sm[0][1]["text"], "зміна графіка: повідомлення із закресленою старою годиною")
+    check(sm[0][1]["link_preview_options"]["url"].startswith("https://raw.githubusercontent.com/AlexSoft132/outage-data/images/kyiv/gpv-3-2.png") and sm[0][1]["link_preview_options"]["show_above_text"], "картинка над текстом")
+    first_mid = mids[0]
+    sent.clear()
+    SAMPLE["fact"]["data"]["1796421600"]["GPV3.2"] = _hours(h3="no", h4="no", h6="no")
+    S.sched_refresh(); S.tg_dispatch()
+    sm = [x for x in sent if x[0] == "sendMessage"]; dl = [x for x in sent if x[0] == "deleteMessage"]
+    check(len(sm) == 1 and "<s>🕐 01:00 - 03:00" in sm[0][1]["text"] and "<s>🕐 19:00 - 20:00" in sm[0][1]["text"], "закреслені години накопичуються")
+    check(len(dl) == 1 and dl[0][1]["message_id"] == first_mid, "попереднє повідомлення за ту саму добу видаляється")
+    # помилка Telegram: тимчасова - повторимо, назавжди - запишемо
+    sent.clear()
+    SAMPLE["fact"]["data"]["1796421600"]["GPV3.2"] = _hours(h3="no", h8="no")
+    S.sched_refresh()
+    def boom(method, params=None, timeout=35):
+        raise S.TgError("Telegram: URLError", 0)
+    S.tg_call = boom; S.tg_dispatch()
+    S.tg_call = fake_tg; S.tg_dispatch()
+    check(len([x for x in sent if x[0] == "sendMessage"]) == 1, "після тимчасової помилки повідомлення надсилається повторно, без втрат")
+    def forbidden(method, params=None, timeout=35):
+        raise S.TgError("Telegram 403: Forbidden: bot was kicked", 403)
+    SAMPLE["fact"]["data"]["1796421600"]["GPV3.2"] = _hours(h3="no", h9="no")
+    S.sched_refresh(); S.tg_call = forbidden; S.tg_dispatch(); S.tg_call = fake_tg
+    r = PAN("GET", "/admin/api/telegram?device=%d" % did, jar=jar)[1]
+    check(r["chats"][0]["last_error"].startswith("Telegram 403"), "помилка 403 показується в панелі")
+    sent.clear(); S.tg_dispatch()
+    check(sent == [], "після постійної помилки не повторюємо одне й те саме")
+    # ТЕСТ з панелі
+    sent.clear()
+    code, r = PAN("POST", "/admin/api/telegram/test", {"device": did, "chat_id": GRP}, headers=CS, jar=jar)
+    check(code == 200 and sent and "🧪" in sent[-1][1]["text"], "тестове повідомлення з панелі")
+    check(PAN("POST", "/admin/api/telegram/test", {"device": did, "chat_id": 42}, headers=CS, jar=jar)[0] == 404, "тест у не підключений чат неможливий")
+    # щоденне о 00:05 наступної доби
+    S.now = lambda: D0 + 86400 + 6 * 60
+    sent.clear(); S.tg_dispatch()
+    sm = [x for x in sent if x[0] == "sendMessage"]
+    check(len(sm) == 1 and "на сьогодні, 06.12.2026" in sm[0][1]["text"] and "на завтра" not in sm[0][1]["text"], "щоденний графік надсилається після 00:05")
+    sent.clear(); S.tg_dispatch()
+    check(sent == [], "щоденний графік надсилається один раз")
+    # оголошення оператора
+    SAMPLE["attention"] = {"text": "Екстрені відключення <тест>"}
+    S.sched_refresh(); sent.clear(); S.tg_dispatch()
+    sm = [x for x in sent if x[0] == "sendMessage"]
+    check(len(sm) == 1 and "Повідомлення від оператора" in sm[0][1]["text"] and "&lt;тест&gt;" in sm[0][1]["text"], "нове оголошення оператора з екрануванням HTML")
+finally:
+    S.now = _real_now
+# перемикання назад очищає стан
+check(PAN("POST", "/admin/api/telegram/sender", {"device": did, "sender": "board"}, headers=CS, jar=jar)[1]["sender"] == "board"
+      and S.q("SELECT COUNT(*) c FROM tg_state WHERE device_id=?", (did,), one=True)["c"] == 0, "повернення до «плата» очищає стан розсилки")
+sent.clear(); S.tg_dispatch()
+check(sent == [], "режим «плата»: сервер нічого не надсилає")
+# плата з новою прошивкою отримує команду
+S.q("UPDATE devices SET settings=? WHERE id=?", (json.dumps({"outage_region": "kyiv", "outage_group": "GPV3.2", "schedule_sender": "board"}), did))
+PAN("POST", "/admin/api/telegram/sender", {"device": did, "sender": "server"}, headers=CS, jar=jar)
+c = S.q("SELECT args FROM commands WHERE device_id=? AND type='set' AND args LIKE '%schedule_sender%' AND status='pending'", (did,), one=True)
+check(c is not None and json.loads(c["args"]) == {"key": "schedule_sender", "value": "server"}, "для нової прошивки в чергу додається команда schedule_sender")
+check(S.validate_command("set", {"key": "schedule_sender", "value": "x"})[1] is not None and S.validate_command("set", {"key": "schedule_sender", "value": "board"})[1] is None, "перевірка значення schedule_sender")
+
 # --- забути плату
 check(PAN("POST", "/admin/api/device", {"id": did, "action": "forget"}, headers=CS, jar=jar)[0] == 200, "плату видалено")
 check(API("POST", "/v1/heartbeat", {}, headers=H)[0] == 401, "після видалення старий токен недійсний")

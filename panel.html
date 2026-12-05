@@ -426,10 +426,24 @@ th{color:var(--mut);font-weight:600;font-size:12px}.tw{overflow-x:auto}
     box.appendChild(el('h3', 'Підключені чати'));
     if (!j.chats.length) box.appendChild(el('div', 'Поки немає', 'mut'));
     j.chats.forEach(function (c) {
-      var r = el('div', null, 'row'); r.appendChild(el('span', (c.kind === 'private' ? 'Особистий' : 'Група') + ': ' + (c.title || c.chat_id) + ' (' + c.chat_id + ')'));
+      var wrap = el('div'); wrap.style.marginBottom = '8px';
+      var r = el('div', null, 'row'); r.style.marginBottom = '2px'; r.appendChild(el('span', (c.kind === 'private' ? 'Особистий' : 'Група') + ': ' + (c.title || c.chat_id) + ' (' + c.chat_id + ')'));
+      var t = el('button', 'Тест', 'sec'); t.onclick = function () { t.disabled = true; msg('tgmsg', 'Надсилаю тест…'); api('POST', '/admin/api/telegram/test', { device: tgDev.id, chat_id: c.chat_id }).then(function () { msg('tgmsg', 'Тест надіслано'); }).catch(function (e) { msg('tgmsg', e.message, true); }).then(function () { t.disabled = false; }); };
       var b = el('button', 'Відʼєднати', 'sec'); b.onclick = function () { if (confirm('Відʼєднати цей чат?')) api('POST', '/admin/api/telegram/unlink', { device: tgDev.id, chat_id: c.chat_id }).then(loadTg).catch(function (e) { msg('tgmsg', e.message, true); }); };
-      r.appendChild(b); box.appendChild(r);
+      r.appendChild(t); r.appendChild(b); wrap.appendChild(r);
+      if (c.last_error) wrap.appendChild(el('div', 'Помилка: ' + c.last_error, 'err'));
+      else if (c.last_ok) wrap.appendChild(el('div', 'Остання відправка: ' + fmtTime(c.last_ok), 'mut'));
+      box.appendChild(wrap);
     });
+    box.appendChild(el('h3', 'Хто надсилає графіки'));
+    var sel = el('select'); [['board', 'Плата (як раніше)'], ['server', 'Сервер']].forEach(function (o) { var op = el('option', o[1]); op.value = o[0]; if (o[0] === j.sender) op.selected = true; sel.appendChild(op); });
+    sel.onchange = function () {
+      api('POST', '/admin/api/telegram/sender', { device: tgDev.id, sender: sel.value }).then(function (x) { msg('tgmsg', x.sender === 'server' ? 'Тепер графіки надсилає сервер' : 'Тепер графіки надсилає плата'); renderTg(x); }).catch(function (e) { msg('tgmsg', e.message, true); loadTg(); });
+    };
+    box.appendChild(sel);
+    box.appendChild(el('div', j.sender === 'server'
+      ? (j.board_has_sender ? 'Плата не надсилає графіки сама (щоб не було дублів). Нагадування про відключення лишаються на платі.' : 'Увага: ця плата ще на старій прошивці й може надсилати графіки теж. Оновіть прошивку, щоб не було дублів.')
+      : 'Графіки надсилає сама плата зі своїм токеном. Сервер у цей чат нічого не пише.', 'note'));
   }
   $('tgnew').onclick = function () { if (!tgDev || !confirm('Створити нове посилання? Старе перестане працювати (вже підключені чати лишаться).')) return; api('POST', '/admin/api/telegram/newlink', { device: tgDev.id }).then(renderTg).catch(function (e) { msg('tgmsg', e.message, true); }); };
   $('tgclose').onclick = function () { $('tgm').hidden = true; };

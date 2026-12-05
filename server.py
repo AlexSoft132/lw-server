@@ -22,9 +22,12 @@ import struct
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
+
+import schedmsg
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -44,7 +47,7 @@ DEFAULTS = {
     "insecure_cookies": False,           # True лише для локальних тестів без HTTPS
     "schedule_base": "https://raw.githubusercontent.com/AlexSoft132/outage-data/main/",   # сховище графіків (data/<код>.json), те саме, що в прошивці
     "telegram_bot_token": "",            # токен спільного бота проєкту (лише тут; у панель і логи не потрапляє)
-    "schedule_interval": 600,            # як часто сервер перезавантажує графіки, секунд
+    "schedule_interval": 300,            # як часто сервер перезавантажує графіки, секунд
 }
 
 CHIPS = ("c3", "s3", "c6")
@@ -55,6 +58,7 @@ SETTINGS = {
     "schedule_image": re.compile(r"^(changes|weekly|days|none)$"),
     "daily_image": re.compile(r"^(days|weekly|none)$"),
     "schedule_messages": re.compile(r"^(replace|all)$"),
+    "schedule_sender": re.compile(r"^(board|server)$"),
     "outage_region": re.compile(r"^(?:(?:oe|vn)/[A-Za-z0-9_-]{3,50}|[a-z0-9-]{2,40})$"),
     "outage_group": re.compile(r"^GPV\d{1,2}\.\d$"),
     "telegram_chat_id": re.compile(r"^-?\d{5,18}$"),
@@ -116,6 +120,8 @@ def db():
         CREATE TABLE IF NOT EXISTS tg_tokens(device_id INTEGER PRIMARY KEY, token TEXT UNIQUE NOT NULL, created_at INTEGER);
         CREATE TABLE IF NOT EXISTS tg_links(device_id INTEGER NOT NULL, chat_id INTEGER NOT NULL, kind TEXT, title TEXT DEFAULT '', created_at INTEGER,
           PRIMARY KEY(device_id, chat_id));
+        CREATE TABLE IF NOT EXISTS tg_sender(device_id INTEGER PRIMARY KEY, mode TEXT NOT NULL DEFAULT 'board');
+        CREATE TABLE IF NOT EXISTS tg_state(device_id INTEGER NOT NULL, chat_id INTEGER NOT NULL, state TEXT DEFAULT '{}', PRIMARY KEY(device_id, chat_id));
         CREATE TABLE IF NOT EXISTS sched_groups(region TEXT NOT NULL, grp TEXT NOT NULL, added_at INTEGER, PRIMARY KEY(region, grp));
         CREATE TABLE IF NOT EXISTS sched_cache(region TEXT NOT NULL, grp TEXT NOT NULL, fetched_at INTEGER, days TEXT DEFAULT '[]', PRIMARY KEY(region, grp));
         CREATE TABLE IF NOT EXISTS sched_regions(region TEXT PRIMARY KEY, checked_at INTEGER, fetched_at INTEGER, ok INTEGER DEFAULT 0,
@@ -436,6 +442,7 @@ def sched_loop():
     while True:
         try:
             sched_refresh()
+            tg_dispatch()
         except Exception as e:
             sys.stderr.write("sched_refresh: %r\n" % (e,))
         time.sleep(max(60, int(CFG["schedule_interval"])))
@@ -474,20 +481,33 @@ TG_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 TG_STATE = {"username": ""}
 
 
+class TgError(RuntimeError):
+    def __init__(self, msg, code=0):
+        super().__init__(msg)
+        self.code = code            # HTTP-код Telegram; 0 - немає зв'язку
+
+
 def tg_call(method, params=None, timeout=35):
-    """Виклик Bot API. Токен нікуди не виводиться: у помилках лише їхній тип."""
+    """Виклик Bot API. Токен нікуди не виводиться: у помилках лише їхній тип і опис Telegram."""
     token = CFG.get("telegram_bot_token") or ""
     if not token:
-        raise RuntimeError("telegram_bot_token не задано")
+        raise TgError("telegram_bot_token не задано")
     req = urllib.request.Request("https://api.telegram.org/bot%s/%s" % (token, method),
                                  data=json.dumps(params or {}).encode(), headers={"Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             d = json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        desc = ""
+        try:
+            desc = str(json.loads(e.read()).get("description", ""))[:100]
+        except Exception:
+            pass
+        raise TgError("Telegram %d: %s" % (e.code, desc), e.code) from None
     except Exception as e:
-        raise RuntimeError("Telegram: " + e.__class__.__name__) from None
+        raise TgError("Telegram: " + e.__class__.__name__) from None
     if not d.get("ok"):
-        raise RuntimeError("Telegram: " + str(d.get("description", "помилка"))[:100])
+        raise TgError("Telegram: " + str(d.get("description", "помилка"))[:100], int(d.get("error_code") or 400))
     return d["result"]
 
 
@@ -503,7 +523,7 @@ def tg_token_for(device_id):
 def tg_say(chat_id, text):
     try:
         tg_call("sendMessage", {"chat_id": chat_id, "text": text, "disable_web_page_preview": True})
-    except RuntimeError as e:
+    except TgError as e:
         sys.stderr.write("tg_say: %s\n" % e)
 
 
@@ -563,13 +583,142 @@ def tg_loop():
             time.sleep(10)
 
 
+
+# ----------------------------------------------------------------------------- розсилка графіків із сервера
+TG_LOCK = threading.Lock()
+
+
+def tg_send_msg(chat_id, m):
+    """Надсилає повідомлення {"img","text","sched"}; повертає message_id."""
+    p = {"chat_id": chat_id, "text": m["text"], "parse_mode": "HTML"}
+    if m.get("img"):
+        p["link_preview_options"] = {"url": m["img"], "show_above_text": True, "prefer_large_media": True}
+    r = tg_call("sendMessage", p)
+    return int(r.get("message_id", 0)) if isinstance(r, dict) else 0
+
+
+def tg_sender_mode(device_id):
+    r = q("SELECT mode FROM tg_sender WHERE device_id=?", (device_id,), one=True)
+    return r["mode"] if r else "board"
+
+
+def tg_dispatch_link(chat_id, state, days, fetched_at, region, group, cfgs, att_text, t):
+    """Обробляє один чат: зміни графіка, оголошення оператора, щоденний графік. Повертає новий стан або None (повторити пізніше)."""
+    mid = schedmsg.kyiv_midnight(t)
+    image_mode = cfgs.get("schedule_image", "changes")
+    daily_image = cfgs.get("daily_image", "days")
+    replace = cfgs.get("schedule_messages", "replace") == "replace"
+    if state.get("region") != region or state.get("group") != group:
+        state = {"region": region, "group": group}
+    core = state.get("core") or schedmsg.new_state()
+    first = not (core["ts0"] or core["ts1"])
+    msgs, ncore = schedmsg.detect_changes(core, t, days, group, region, image_mode, replace, daily_image, fetched_at)
+    kinds = ["change"] * len(msgs)
+    ah = schedmsg.attention_hash(att_text)
+    if "seen_att" not in state:
+        state["seen_att"] = ah                    # перший запуск: оголошення лише запамʼятовуємо
+    elif ah != state["seen_att"]:
+        if att_text:
+            msgs.append(schedmsg.attention_message(att_text))
+            kinds.append("att")
+        state["seen_att"] = ah
+    if first and (ncore["ts0"] or ncore["ts1"]):
+        state["daily_day"] = mid                  # щойно підключили: сьогоднішній щоденний графік не надсилаємо
+    elif t >= mid + 300 and state.get("daily_day") != mid:
+        if "change" in kinds or t - state.get("last_change_at", 0) < 180:
+            state["daily_day"] = mid              # щойно надіслано оновлення: не дублюємо
+        else:
+            dm = schedmsg.daily_message(t, days, group, region, daily_image, replace, fetched_at)
+            if dm:
+                msgs.append(dm)
+                kinds.append("daily")
+                state["daily_day"] = mid
+    sent_any = False
+    for m, kind in zip(msgs, kinds):
+        try:
+            new_id = tg_send_msg(chat_id, m)
+        except TgError as e:
+            if e.code in (0, 429) or e.code >= 500:      # тимчасова помилка
+                if not sent_any:
+                    return None
+                break
+            state["last_error"], state["last_error_at"] = str(e), t   # чат недоступний (не натиснуто Start, бота вилучено тощо)
+            continue
+        sent_any = True
+        state["last_ok"] = t
+        state.pop("last_error", None)
+        if kind == "change":
+            state["last_change_at"] = t
+        if m["sched"] and new_id:                         # режим заміни: попереднє повідомлення за ту саму добу видаляємо
+            old = state.get("mid")
+            if old and old != new_id and state.get("mid_day") == mid:
+                try:
+                    tg_call("deleteMessage", {"chat_id": chat_id, "message_id": old})
+                except TgError:
+                    pass
+            state["mid"], state["mid_day"] = new_id, mid
+    state["core"] = ncore
+    return state
+
+
+def tg_dispatch():
+    """Для плат з режимом «сервер» надсилає у привʼязані чати зміни графіка та щоденний графік."""
+    if not CFG.get("telegram_bot_token"):
+        return
+    with TG_LOCK:
+        t = now()
+        for dev in q("SELECT id, settings FROM devices"):
+            if tg_sender_mode(dev["id"]) != "server":
+                continue
+            try:
+                cfgs = json.loads(dev["settings"] or "{}")
+            except ValueError:
+                continue
+            region, group = cfgs.get("outage_region"), cfgs.get("outage_group")
+            if not (isinstance(region, str) and isinstance(group, str) and region != "off"
+                    and SCHED_RE_REGION.match(region) and SCHED_RE_GROUP.match(group)):
+                continue
+            links = q("SELECT chat_id FROM tg_links WHERE device_id=?", (dev["id"],))
+            c = q("SELECT fetched_at, days FROM sched_cache WHERE region=? AND grp=?", (region, group), one=True)
+            if not links or not c:
+                continue
+            rg = q("SELECT attention FROM sched_regions WHERE region=?", (region,), one=True)
+            days = json.loads(c["days"])
+            for l in links:
+                row = q("SELECT state FROM tg_state WHERE device_id=? AND chat_id=?", (dev["id"], l["chat_id"]), one=True)
+                try:
+                    state = json.loads(row["state"]) if row else {}
+                    ns = tg_dispatch_link(l["chat_id"], state, days, c["fetched_at"], region, group, cfgs,
+                                          (rg["attention"] if rg else "") or "", t)
+                except Exception as e:
+                    sys.stderr.write("tg_dispatch: %s\n" % e.__class__.__name__)
+                    continue
+                if ns is not None:
+                    q("INSERT INTO tg_state(device_id, chat_id, state) VALUES(?,?,?) "
+                      "ON CONFLICT(device_id, chat_id) DO UPDATE SET state=excluded.state", (dev["id"], l["chat_id"], json.dumps(ns)))
+
+
 def tg_info(device_id):
     bot = TG_STATE["username"]
     tok = tg_token_for(device_id)
+    chats = []
+    for r in q("SELECT l.chat_id, l.kind, l.title, l.created_at, s.state FROM tg_links l "
+               "LEFT JOIN tg_state s ON s.device_id=l.device_id AND s.chat_id=l.chat_id WHERE l.device_id=? ORDER BY l.created_at", (device_id,)):
+        try:
+            st = json.loads(r["state"] or "{}")
+        except ValueError:
+            st = {}
+        chats.append({"chat_id": r["chat_id"], "kind": r["kind"], "title": r["title"], "created_at": r["created_at"],
+                      "last_ok": st.get("last_ok"), "last_error": st.get("last_error", "")})
+    dev = q("SELECT settings FROM devices WHERE id=?", (device_id,), one=True)
+    try:
+        board_has = "schedule_sender" in json.loads(dev["settings"] or "{}")
+    except (ValueError, TypeError):
+        board_has = False
     return {"configured": bool(CFG.get("telegram_bot_token")), "bot": bot,
             "private_link": "https://t.me/%s?start=%s" % (bot, tok) if bot else "",
             "group_link": "https://t.me/%s?startgroup=%s" % (bot, tok) if bot else "",
-            "chats": [dict(r) for r in q("SELECT chat_id, kind, title, created_at FROM tg_links WHERE device_id=? ORDER BY created_at", (device_id,))]}
+            "chats": chats, "sender": tg_sender_mode(device_id), "board_has_sender": board_has}
 
 
 # ----------------------------------------------------------------------------- базовий обробник
@@ -838,6 +987,10 @@ class PanelHandler(Base):
                 return self.tg_unlink()
             if u.path == "/admin/api/telegram/newlink":
                 return self.tg_newlink()
+            if u.path == "/admin/api/telegram/sender":
+                return self.tg_set_sender()
+            if u.path == "/admin/api/telegram/test":
+                return self.tg_test()
             if u.path == "/admin/api/schedules/add":
                 return self.sched_add()
             if u.path == "/admin/api/schedules/delete":
@@ -917,6 +1070,8 @@ class PanelHandler(Base):
         elif d.get("action") == "forget":
             q("DELETE FROM commands WHERE device_id=?", (did,))
             q("DELETE FROM tg_tokens WHERE device_id=?", (did,))
+            q("DELETE FROM tg_sender WHERE device_id=?", (did,))
+            q("DELETE FROM tg_state WHERE device_id=?", (did,))
             q("DELETE FROM tg_links WHERE device_id=?", (did,))
             q("DELETE FROM devices WHERE id=?", (did,))
             audit("panel", f"forget device {did}")
@@ -931,6 +1086,7 @@ class PanelHandler(Base):
         if not isinstance(d.get("device"), int) or not isinstance(d.get("chat_id"), int):
             return self.send(400, {"error": "device/chat_id"})
         q("DELETE FROM tg_links WHERE device_id=? AND chat_id=?", (d["device"], d["chat_id"]))
+        q("DELETE FROM tg_state WHERE device_id=? AND chat_id=?", (d["device"], d["chat_id"]))
         audit("panel", f"telegram unlink device {d['device']}")
         self.send(200, {"ok": True})
 
@@ -944,6 +1100,63 @@ class PanelHandler(Base):
         q("DELETE FROM tg_tokens WHERE device_id=?", (d["device"],))
         audit("panel", f"telegram newlink device {d['device']}")
         self.send(200, tg_info(d["device"]))
+
+    def tg_set_sender(self):
+        """Хто надсилає графіки в Telegram: server (цей сервер) або board (сама плата)."""
+        if not self.need_auth(True):
+            return
+        d = self.read_json()
+        did, mode = d.get("device"), d.get("sender")
+        if not isinstance(did, int) or mode not in ("board", "server"):
+            return self.send(400, {"error": "device/sender"})
+        dev = q("SELECT settings FROM devices WHERE id=?", (did,), one=True)
+        if not dev:
+            return self.send(404, {"error": "плату не знайдено"})
+        if mode == "server" and not CFG.get("telegram_bot_token"):
+            return self.send(400, {"error": "токен спільного бота не задано на сервері"})
+        q("INSERT INTO tg_sender(device_id, mode) VALUES(?,?) ON CONFLICT(device_id) DO UPDATE SET mode=excluded.mode", (did, mode))
+        q("DELETE FROM tg_state WHERE device_id=?", (did,))          # новий початок: перший графік лише запамʼятовується
+        try:
+            has = "schedule_sender" in json.loads(dev["settings"] or "{}")
+        except ValueError:
+            has = False
+        if has:                                                        # нова прошивка сама припиняє надсилати графіки
+            q("UPDATE commands SET status='failed', result='замінено новою' WHERE device_id=? AND type='set' AND status IN ('pending','sent') AND args LIKE ?",
+              (did, '%"key": "schedule_sender"%'))
+            q("INSERT INTO commands(device_id, type, args, created_at) VALUES(?,?,?,?)",
+              (did, "set", json.dumps({"key": "schedule_sender", "value": mode}), now()))
+        audit("panel", f"telegram sender device {did} {mode}")
+        self.send(200, tg_info(did))
+
+    def tg_test(self):
+        """Надсилає в чат тестовий графік плати (стан розсилки не змінюється)."""
+        if not self.need_auth(True):
+            return
+        d = self.read_json()
+        did, chat = d.get("device"), d.get("chat_id")
+        if not isinstance(did, int) or not isinstance(chat, int):
+            return self.send(400, {"error": "device/chat_id"})
+        if not q("SELECT 1 FROM tg_links WHERE device_id=? AND chat_id=?", (did, chat), one=True):
+            return self.send(404, {"error": "чат не підключено"})
+        if not rate_hit("tg-test", 20, 600):
+            return self.send(429, {"error": "забагато тестів, зачекайте кілька хвилин"})
+        dev = q("SELECT settings FROM devices WHERE id=?", (did,), one=True)
+        try:
+            cfgs = json.loads(dev["settings"] or "{}")
+        except (ValueError, TypeError):
+            cfgs = {}
+        region, group = cfgs.get("outage_region"), cfgs.get("outage_group")
+        c = q("SELECT fetched_at, days FROM sched_cache WHERE region=? AND grp=?", (region, group), one=True)
+        if not c:
+            return self.send(400, {"error": "для цієї плати ще немає графіка (регіон/черга не задані або не завантажено)"})
+        m = schedmsg.test_message(now(), json.loads(c["days"]), group, region, cfgs.get("schedule_image", "changes"), c["fetched_at"])
+        if not m:
+            return self.send(400, {"error": "у джерелі немає графіка на сьогодні"})
+        try:
+            tg_send_msg(chat, m)
+        except TgError as e:
+            return self.send(400, {"error": str(e)})
+        self.send(200, {"ok": True})
 
     def sched_add(self):
         if not self.need_auth(True):

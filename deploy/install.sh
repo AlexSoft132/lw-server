@@ -7,8 +7,8 @@ PATH="$PATH:/usr/sbin:/sbin:/usr/local/sbin"; export PATH
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
 id lwsrv >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin lwsrv
 mkdir -p /opt/lw-server /var/lib/lw-server
-cp "$SRC/server.py" "$SRC/panel.html" /opt/lw-server/
-chown -R root:root /opt/lw-server && chmod 755 /opt/lw-server && chmod 644 /opt/lw-server/server.py /opt/lw-server/panel.html
+cp "$SRC/server.py" "$SRC/schedmsg.py" "$SRC/panel.html" /opt/lw-server/
+chown -R root:root /opt/lw-server && chmod 755 /opt/lw-server && chmod 644 /opt/lw-server/server.py /opt/lw-server/schedmsg.py /opt/lw-server/panel.html
 chown lwsrv:lwsrv /var/lib/lw-server && chmod 700 /var/lib/lw-server
 if [ ! -f /etc/lw-server.json ]; then
   cp "$SRC/deploy/lw-server.json" /etc/lw-server.json
