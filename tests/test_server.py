@@ -215,6 +215,37 @@ check(S.q("SELECT COUNT(*) c FROM sched_cache WHERE region='lviv'", one=True)["c
 check(PAN("POST", "/admin/api/schedules/delete", {"region": "kyiv", "group": "GPV3.2"}, headers=CS, jar=jar)[0] == 200
       and not [x for x in PAN("GET", "/admin/api/schedules", jar=jar)[1]["groups"] if x["region"] == "kyiv"], "ручну групу можна прибрати")
 
+
+# --- Telegram: підключення чатів до плати
+sent = []
+S.tg_call = lambda method, params=None, timeout=35: sent.append((method, params)) or {}
+check(PAN("GET", "/admin/api/telegram?device=%d" % did)[0] == 401, "посилання Telegram без входу недоступне")
+S.TG_STATE["username"] = "TestBot"
+code, r = PAN("GET", "/admin/api/telegram?device=%d" % did, jar=jar)
+tgt = r["private_link"].split("start=")[1] if code == 200 else ""
+check(code == 200 and r["private_link"].startswith("https://t.me/TestBot?start=") and r["group_link"].startswith("https://t.me/TestBot?startgroup=" + tgt) and r["chats"] == [], "є посилання для особистого чату й групи")
+check(PAN("GET", "/admin/api/telegram?device=%d" % did, jar=jar)[1]["private_link"].endswith(tgt), "посилання стале між запитами")
+S.tg_handle({"chat": {"id": 555000111, "type": "private", "first_name": "Іван"}, "text": "/start " + tgt})
+r = PAN("GET", "/admin/api/telegram?device=%d" % did, jar=jar)[1]
+check(len(r["chats"]) == 1 and r["chats"][0]["chat_id"] == 555000111 and r["chats"][0]["kind"] == "private", "/start з токеном привʼязує особистий чат")
+check(sent and sent[-1][0] == "sendMessage" and "Підключено" in sent[-1][1]["text"], "бот підтверджує підключення")
+S.tg_handle({"chat": {"id": -1001234567890, "type": "supergroup", "title": "Сусіди"}, "text": "/start@TestBot " + tgt})
+r = PAN("GET", "/admin/api/telegram?device=%d" % did, jar=jar)[1]
+check(len(r["chats"]) == 2 and [c for c in r["chats"] if c["kind"] == "group"], "група теж підключається")
+n = len(sent)
+S.tg_handle({"chat": {"id": 777000222, "type": "private"}, "text": "/start AAAAAAAAAAAAA"})
+check(sent[-1][1]["chat_id"] == 777000222 and "недійсне" in sent[-1][1]["text"] and S.q("SELECT COUNT(*) c FROM tg_links", one=True)["c"] == 2, "невідомий токен нічого не привʼязує")
+S.tg_handle({"chat": {"id": 777000222, "type": "private"}, "text": "/id"})
+check("777000222" in sent[-1][1]["text"], "/id показує Chat ID")
+S.tg_handle({"chat": {"id": 1, "type": "private"}, "text": "привіт"})
+check(len(sent) == n + 2, "звичайний текст ігнорується")
+check(PAN("POST", "/admin/api/telegram/unlink", {"device": did, "chat_id": 555000111}, jar=jar)[0] == 403, "відʼєднання без CSRF відхиляється")
+check(PAN("POST", "/admin/api/telegram/unlink", {"device": did, "chat_id": 555000111}, headers=CS, jar=jar)[0] == 200 and len(PAN("GET", "/admin/api/telegram?device=%d" % did, jar=jar)[1]["chats"]) == 1, "чат можна відʼєднати")
+r = PAN("POST", "/admin/api/telegram/newlink", {"device": did}, headers=CS, jar=jar)[1]
+check(r["private_link"].split("start=")[1] != tgt and len(r["chats"]) == 1, "нове посилання змінює токен, чати лишаються")
+S.tg_handle({"chat": {"id": 888000333, "type": "private"}, "text": "/start " + tgt})
+check(S.q("SELECT COUNT(*) c FROM tg_links WHERE chat_id=888000333", one=True)["c"] == 0, "старий токен більше не працює")
+
 # --- забути плату
 check(PAN("POST", "/admin/api/device", {"id": did, "action": "forget"}, headers=CS, jar=jar)[0] == 200, "плату видалено")
 check(API("POST", "/v1/heartbeat", {}, headers=H)[0] == 401, "після видалення старий токен недійсний")

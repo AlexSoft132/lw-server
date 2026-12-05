@@ -117,6 +117,15 @@ th{color:var(--mut);font-weight:600;font-size:12px}.tw{overflow-x:auto}
 </div>
 </div>
 
+<div id="tgm" class="modal" hidden>
+  <div class="mbox">
+    <h2 id="tgt">Telegram</h2>
+    <div id="tgb"></div>
+    <div class="row" style="margin-top:14px"><button class="sec" id="tgnew">Нове посилання</button><button class="sec" id="tgclose">Закрити</button></div>
+    <div id="tgmsg" class="msg"></div>
+  </div>
+</div>
+
 <div id="cfgm" class="modal" hidden>
   <div class="mbox">
     <h2 id="cfgt">Налаштування плати</h2>
@@ -185,7 +194,8 @@ th{color:var(--mut);font-weight:600;font-size:12px}.tw{overflow-x:auto}
         var c6 = el('td'); var cf = el('button', 'Налаштувати'); cf.onclick = function () { openCfg(d); };
         var rn = el('button', 'Назва', 'sec'); rn.onclick = function () { var n = prompt('Назва плати', d.name || ''); if (n !== null) api('POST', '/admin/api/device', { id: d.id, action: 'rename', name: n }).then(refresh); };
         var fg = el('button', 'Забути', 'sec'); fg.onclick = function () { if (confirm('Видалити плату з реєстру? Якщо вона ввімкнена, вона зареєструється знову сама при наступному зв\u2019язку.')) api('POST', '/admin/api/device', { id: d.id, action: 'forget' }).then(refresh); };
-        c6.appendChild(cf); c6.appendChild(document.createTextNode(' ')); c6.appendChild(rn); c6.appendChild(document.createTextNode(' ')); c6.appendChild(fg); tr.appendChild(c6);
+        var tgb = el('button', 'Telegram', 'sec'); tgb.onclick = function () { openTg(d); };
+        c6.appendChild(cf); c6.appendChild(document.createTextNode(' ')); c6.appendChild(tgb); c6.appendChild(document.createTextNode(' ')); c6.appendChild(rn); c6.appendChild(document.createTextNode(' ')); c6.appendChild(fg); tr.appendChild(c6);
         tb.appendChild(tr);
       });
       var fb = $('fws'); fb.textContent = '';
@@ -393,6 +403,36 @@ th{color:var(--mut);font-weight:600;font-size:12px}.tw{overflow-x:auto}
       .catch(function (e) { msg('sg_msg', e.message, true); }).then(function () { b.disabled = false; });
   };
   setInterval(function () { if (tab === 'sched' && !$('app').hidden) loadSched(); }, 30000);
+
+  // ---- підключення чатів Telegram до плати (спільний бот)
+  var tgDev = null;
+  function openTg(d) { tgDev = d; $('tgt').textContent = 'Telegram: ' + (d.name || d.mac); $('tgmsg').textContent = ''; $('tgm').hidden = false; loadTg(); }
+  function loadTg() { api('GET', '/admin/api/telegram?device=' + tgDev.id).then(renderTg).catch(function (e) { msg('tgmsg', e.message, true); }); }
+  function linkRow(box, label, url) {
+    box.appendChild(el('label', label));
+    var a = el('input'); a.value = url; a.readOnly = true; a.onclick = function () { a.select(); }; box.appendChild(a);
+    var r = el('div', null, 'row'); r.style.marginTop = '6px';
+    var op = el('button', 'Відкрити', 'sec'); op.onclick = function () { window.open(url, '_blank', 'noopener'); };
+    var cp = el('button', 'Копіювати', 'sec'); cp.onclick = function () { a.select(); try { navigator.clipboard.writeText(url); msg('tgmsg', 'Скопійовано'); } catch (e) { document.execCommand('copy'); } };
+    r.appendChild(op); r.appendChild(cp); box.appendChild(r);
+  }
+  function renderTg(j) {
+    var box = $('tgb'); box.textContent = '';
+    if (!j.configured) { box.appendChild(el('div', 'Токен спільного бота ще не додано в налаштування сервера (telegram_bot_token).', 'err')); return; }
+    if (!j.bot) { box.appendChild(el('div', 'Бот ще запускається, оновіть вікно за хвилину.', 'mut')); return; }
+    linkRow(box, 'Посилання для особистого чату', j.private_link);
+    linkRow(box, 'Посилання для групи (бот додається в групу)', j.group_link);
+    box.appendChild(el('div', 'Людина відкриває посилання й натискає Start, і чат підключається до цієї плати.', 'mut'));
+    box.appendChild(el('h3', 'Підключені чати'));
+    if (!j.chats.length) box.appendChild(el('div', 'Поки немає', 'mut'));
+    j.chats.forEach(function (c) {
+      var r = el('div', null, 'row'); r.appendChild(el('span', (c.kind === 'private' ? 'Особистий' : 'Група') + ': ' + (c.title || c.chat_id) + ' (' + c.chat_id + ')'));
+      var b = el('button', 'Відʼєднати', 'sec'); b.onclick = function () { if (confirm('Відʼєднати цей чат?')) api('POST', '/admin/api/telegram/unlink', { device: tgDev.id, chat_id: c.chat_id }).then(loadTg).catch(function (e) { msg('tgmsg', e.message, true); }); };
+      r.appendChild(b); box.appendChild(r);
+    });
+  }
+  $('tgnew').onclick = function () { if (!tgDev || !confirm('Створити нове посилання? Старе перестане працювати (вже підключені чати лишаться).')) return; api('POST', '/admin/api/telegram/newlink', { device: tgDev.id }).then(renderTg).catch(function (e) { msg('tgmsg', e.message, true); }); };
+  $('tgclose').onclick = function () { $('tgm').hidden = true; };
   initSchedForm();
   if (location.hash === '#sched') setTimeout(function () { setTab('sched'); }, 0);
   boot();

@@ -43,6 +43,7 @@ DEFAULTS = {
     "max_firmware_bytes": 4 * 1024 * 1024,
     "insecure_cookies": False,           # True лише для локальних тестів без HTTPS
     "schedule_base": "https://raw.githubusercontent.com/AlexSoft132/outage-data/main/",   # сховище графіків (data/<код>.json), те саме, що в прошивці
+    "telegram_bot_token": "",            # токен спільного бота проєкту (лише тут; у панель і логи не потрапляє)
     "schedule_interval": 600,            # як часто сервер перезавантажує графіки, секунд
 }
 
@@ -112,6 +113,9 @@ def db():
         CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, at INTEGER, who TEXT, what TEXT);
         CREATE TABLE IF NOT EXISTS ratelimit(bucket TEXT, at INTEGER);
         CREATE INDEX IF NOT EXISTS rl ON ratelimit(bucket, at);
+        CREATE TABLE IF NOT EXISTS tg_tokens(device_id INTEGER PRIMARY KEY, token TEXT UNIQUE NOT NULL, created_at INTEGER);
+        CREATE TABLE IF NOT EXISTS tg_links(device_id INTEGER NOT NULL, chat_id INTEGER NOT NULL, kind TEXT, title TEXT DEFAULT '', created_at INTEGER,
+          PRIMARY KEY(device_id, chat_id));
         CREATE TABLE IF NOT EXISTS sched_groups(region TEXT NOT NULL, grp TEXT NOT NULL, added_at INTEGER, PRIMARY KEY(region, grp));
         CREATE TABLE IF NOT EXISTS sched_cache(region TEXT NOT NULL, grp TEXT NOT NULL, fetched_at INTEGER, days TEXT DEFAULT '[]', PRIMARY KEY(region, grp));
         CREATE TABLE IF NOT EXISTS sched_regions(region TEXT PRIMARY KEY, checked_at INTEGER, fetched_at INTEGER, ok INTEGER DEFAULT 0,
@@ -463,6 +467,111 @@ def sched_list():
     return {"groups": groups, "regions": regions, "interval": int(CFG["schedule_interval"])}
 
 
+# ----------------------------------------------------------------------------- спільний бот Telegram
+# Людина відкриває посилання t.me/<бот>?start=<токен плати> і натискає Start: чат привʼязується до плати без введення кодів.
+TG_MAX_CHATS = 5
+TG_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+TG_STATE = {"username": ""}
+
+
+def tg_call(method, params=None, timeout=35):
+    """Виклик Bot API. Токен нікуди не виводиться: у помилках лише їхній тип."""
+    token = CFG.get("telegram_bot_token") or ""
+    if not token:
+        raise RuntimeError("telegram_bot_token не задано")
+    req = urllib.request.Request("https://api.telegram.org/bot%s/%s" % (token, method),
+                                 data=json.dumps(params or {}).encode(), headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            d = json.loads(r.read())
+    except Exception as e:
+        raise RuntimeError("Telegram: " + e.__class__.__name__) from None
+    if not d.get("ok"):
+        raise RuntimeError("Telegram: " + str(d.get("description", "помилка"))[:100])
+    return d["result"]
+
+
+def tg_token_for(device_id):
+    r = q("SELECT token FROM tg_tokens WHERE device_id=?", (device_id,), one=True)
+    if r:
+        return r["token"]
+    tok = secrets.token_urlsafe(9)
+    q("INSERT INTO tg_tokens(device_id, token, created_at) VALUES(?,?,?)", (device_id, tok, now()))
+    return tok
+
+
+def tg_say(chat_id, text):
+    try:
+        tg_call("sendMessage", {"chat_id": chat_id, "text": text, "disable_web_page_preview": True})
+    except RuntimeError as e:
+        sys.stderr.write("tg_say: %s\n" % e)
+
+
+def tg_handle(msg):
+    """Обробляє одне повідомлення, надіслане боту."""
+    chat = msg.get("chat") or {}
+    chat_id, ctype = chat.get("id"), chat.get("type")
+    text = (msg.get("text") or "").strip()
+    if not isinstance(chat_id, int) or not text.startswith("/"):
+        return
+    parts = text.split(None, 1)
+    cmd = parts[0].split("@")[0].lower()
+    arg = parts[1].strip() if len(parts) > 1 else ""
+    if cmd == "/id":
+        return tg_say(chat_id, "Chat ID цього чату: %d" % chat_id)
+    if cmd != "/start":
+        return
+    if not arg:
+        return tg_say(chat_id, "Light Watcher. Щоб підключити плату, відкрийте посилання підключення з панелі або зі сторінки плати.\n"
+                               "Chat ID цього чату: %d" % chat_id)
+    if not TG_TOKEN_RE.match(arg):
+        return tg_say(chat_id, "Некоректне посилання підключення.")
+    if not rate_hit("tg-bind:%d" % chat_id, 10, 600):
+        return tg_say(chat_id, "Забагато спроб, зачекайте кілька хвилин.")
+    row = q("SELECT d.id, d.name, d.mac FROM tg_tokens t JOIN devices d ON d.id=t.device_id WHERE t.token=?", (arg,), one=True)
+    if not row:
+        return tg_say(chat_id, "Посилання застаріло або недійсне. Візьміть нове в панелі.")
+    if q("SELECT COUNT(*) c FROM tg_links WHERE device_id=?", (row["id"],), one=True)["c"] >= TG_MAX_CHATS and \
+            not q("SELECT 1 FROM tg_links WHERE device_id=? AND chat_id=?", (row["id"], chat_id), one=True):
+        return tg_say(chat_id, "До цієї плати вже підключено максимум чатів (%d)." % TG_MAX_CHATS)
+    kind = "private" if ctype == "private" else "group"
+    title = str(chat.get("title") or chat.get("username") or chat.get("first_name") or "")[:60]
+    q("INSERT INTO tg_links(device_id, chat_id, kind, title, created_at) VALUES(?,?,?,?,?) "
+      "ON CONFLICT(device_id, chat_id) DO UPDATE SET kind=excluded.kind, title=excluded.title", (row["id"], chat_id, kind, title, now()))
+    audit("telegram", f"link device {row['id']} chat {kind}")
+    tg_say(chat_id, "✅ Підключено: %s. Графіки відключень надходитимуть сюди." % (row["name"] or row["mac"]))
+
+
+def tg_loop():
+    if not CFG.get("telegram_bot_token"):
+        return
+    offset = 0
+    while True:
+        try:
+            if not TG_STATE["username"]:
+                TG_STATE["username"] = str(tg_call("getMe").get("username") or "")
+                sys.stderr.write("Telegram-бот: @%s\n" % TG_STATE["username"])
+            for u in tg_call("getUpdates", {"offset": offset, "timeout": 25, "allowed_updates": ["message"]}, timeout=40):
+                offset = max(offset, u.get("update_id", 0) + 1)
+                if isinstance(u.get("message"), dict):
+                    try:
+                        tg_handle(u["message"])
+                    except Exception as e:
+                        sys.stderr.write("tg_handle: %s\n" % e.__class__.__name__)
+        except Exception as e:
+            sys.stderr.write("tg_loop: %s\n" % e)
+            time.sleep(10)
+
+
+def tg_info(device_id):
+    bot = TG_STATE["username"]
+    tok = tg_token_for(device_id)
+    return {"configured": bool(CFG.get("telegram_bot_token")), "bot": bot,
+            "private_link": "https://t.me/%s?start=%s" % (bot, tok) if bot else "",
+            "group_link": "https://t.me/%s?startgroup=%s" % (bot, tok) if bot else "",
+            "chats": [dict(r) for r in q("SELECT chat_id, kind, title, created_at FROM tg_links WHERE device_id=? ORDER BY created_at", (device_id,))]}
+
+
 # ----------------------------------------------------------------------------- базовий обробник
 class Base(BaseHTTPRequestHandler):
     server_version = "lw-server"
@@ -695,6 +804,13 @@ class PanelHandler(Base):
             if not self.need_auth():
                 return
             return self.send(200, sched_list())
+        if u.path == "/admin/api/telegram":
+            if not self.need_auth():
+                return
+            did = parse_qs(u.query).get("device", [""])[0]
+            if not did.isdigit() or not q("SELECT 1 FROM devices WHERE id=?", (int(did),), one=True):
+                return self.send(404, {"error": "плату не знайдено"})
+            return self.send(200, tg_info(int(did)))
         self.send(404, {"error": "not found"})
 
     def do_POST(self):
@@ -718,6 +834,10 @@ class PanelHandler(Base):
                 return self.firmware_upload(u)
             if u.path == "/admin/api/firmware/delete":
                 return self.firmware_delete()
+            if u.path == "/admin/api/telegram/unlink":
+                return self.tg_unlink()
+            if u.path == "/admin/api/telegram/newlink":
+                return self.tg_newlink()
             if u.path == "/admin/api/schedules/add":
                 return self.sched_add()
             if u.path == "/admin/api/schedules/delete":
@@ -796,11 +916,34 @@ class PanelHandler(Base):
             q("UPDATE devices SET name=? WHERE id=?", (name, did))
         elif d.get("action") == "forget":
             q("DELETE FROM commands WHERE device_id=?", (did,))
+            q("DELETE FROM tg_tokens WHERE device_id=?", (did,))
+            q("DELETE FROM tg_links WHERE device_id=?", (did,))
             q("DELETE FROM devices WHERE id=?", (did,))
             audit("panel", f"forget device {did}")
         else:
             return self.send(400, {"error": "action"})
         self.send(200, {"ok": True})
+
+    def tg_unlink(self):
+        if not self.need_auth(True):
+            return
+        d = self.read_json()
+        if not isinstance(d.get("device"), int) or not isinstance(d.get("chat_id"), int):
+            return self.send(400, {"error": "device/chat_id"})
+        q("DELETE FROM tg_links WHERE device_id=? AND chat_id=?", (d["device"], d["chat_id"]))
+        audit("panel", f"telegram unlink device {d['device']}")
+        self.send(200, {"ok": True})
+
+    def tg_newlink(self):
+        """Нове посилання підключення: старе перестає працювати."""
+        if not self.need_auth(True):
+            return
+        d = self.read_json()
+        if not isinstance(d.get("device"), int) or not q("SELECT 1 FROM devices WHERE id=?", (d["device"],), one=True):
+            return self.send(400, {"error": "device"})
+        q("DELETE FROM tg_tokens WHERE device_id=?", (d["device"],))
+        audit("panel", f"telegram newlink device {d['device']}")
+        self.send(200, tg_info(d["device"]))
 
     def sched_add(self):
         if not self.need_auth(True):
@@ -927,6 +1070,7 @@ def cmd_run():
     a = serve(ApiHandler, CFG["api_port"])
     p = serve(PanelHandler, CFG["panel_port"])
     threading.Thread(target=sched_loop, daemon=True).start()
+    threading.Thread(target=tg_loop, daemon=True).start()
     print(f"API  http://{CFG['bind']}:{CFG['api_port']}  ({CFG['api_host']})", flush=True)
     print(f"Панель http://{CFG['bind']}:{CFG['panel_port']}  ({CFG['panel_host']})", flush=True)
     try:
