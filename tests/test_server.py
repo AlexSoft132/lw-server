@@ -325,6 +325,45 @@ try:
     check(len(sm) == 1 and "Повідомлення від оператора" in sm[0][1]["text"] and "&lt;тест&gt;" in sm[0][1]["text"], "нове оголошення оператора з екрануванням HTML")
 finally:
     S.now = _real_now
+
+# --- нагадування з сервера
+S.q("UPDATE devices SET settings=?, power=1, last_seen=? WHERE id=?", (json.dumps({"outage_region": "kyiv", "outage_group": "GPV3.2", "schedule_image": "changes"}), S.now(), did))
+PAN("POST", "/admin/api/telegram/sender", {"device": did, "sender": "server"}, headers=CS, jar=jar)
+SAMPLE["fact"]["data"]["1796421600"]["GPV3.2"] = _hours(h11="no", h12="no")      # відключення 10:00-12:00
+SAMPLE["fact"]["data"]["1796508000"]["GPV3.2"] = _hours()
+SAMPLE["attention"] = {"text": "Увага!"}
+S.sched_refresh()
+try:
+    S.now = lambda: _real_now()
+    S.q("UPDATE devices SET power=1, last_seen=? WHERE id=?", (_real_now(), did))
+    sent.clear(); S.tg_remind()
+    check(sent == [], "нагадувань немає, поки відключення далеко")
+    T = {"v": D0 + 9 * 3600 + 50 * 60}
+    S.now = lambda: T["v"]
+    S.q("UPDATE devices SET power=1, last_seen=? WHERE id=?", (T["v"], did))
+    sent.clear(); S.tg_remind()
+    sm = [x for x in sent if x[0] == "sendMessage"]
+    check(len(sm) == 1 and "Через 10 хв планове відключення" in sm[0][1]["text"] and "10:00 - 12:00" in sm[0][1]["text"] and "link_preview_options" not in sm[0][1], "нагадування про відключення надсилається з сервера")
+    sent.clear(); T["v"] += 60; S.q("UPDATE devices SET last_seen=? WHERE id=?", (T["v"], did)); S.tg_remind()
+    check([x for x in sent if x[0] == "sendMessage"] == [], "нагадування надсилається один раз")
+    sent.clear(); T["v"] += 21 * 60; S.q("UPDATE devices SET last_seen=? WHERE id=?", (T["v"], did)); S.tg_remind()
+    check([x for x in sent if x[0] == "deleteMessage"], "нагадування видаляється через 20 хв")
+    T["v"] = D0 + 11 * 3600 + 50 * 60
+    S.q("UPDATE devices SET power=0, last_seen=? WHERE id=?", (T["v"], did))
+    sent.clear(); S.tg_remind()
+    sm = [x for x in sent if x[0] == "sendMessage"]
+    check(len(sm) == 1 and "має з'явитись світло" in sm[0][1]["text"] and "Очікуємо о 12:00" in sm[0][1]["text"], "нагадування про світло, коли світла немає")
+    T["v"] = D0 + 9 * 3600 + 50 * 60 + 86400 - 86400
+    S.q("UPDATE devices SET power=1, last_seen=? WHERE id=?", (1, did))
+    sent.clear(); S.tg_remind()
+    check(sent == [], "плата давно не виходила на звʼязок: нагадувань немає")
+    S.q("UPDATE devices SET power=1, last_seen=? WHERE id=?", (T["v"], did))
+    PAN("POST", "/admin/api/telegram/sender", {"device": did, "sender": "board"}, headers=CS, jar=jar)
+    sent.clear(); S.tg_remind()
+    check(sent == [], "режим «плата»: нагадувань з сервера немає")
+finally:
+    S.now = _real_now
+
 # перемикання назад очищає стан
 check(PAN("POST", "/admin/api/telegram/sender", {"device": did, "sender": "board"}, headers=CS, jar=jar)[1]["sender"] == "board"
       and S.q("SELECT COUNT(*) c FROM tg_state WHERE device_id=?", (did,), one=True)["c"] == 0, "повернення до «плата» очищає стан розсилки")

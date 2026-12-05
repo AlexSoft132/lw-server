@@ -84,5 +84,23 @@ check(M.image_url("lviv", "GPV1.1", 3, "weekly") == "https://raw.githubuserconte
 check(M.image_url("kyiv", "GPV3.2", 3, "none") == "" and M.image_url("off", "GPV3.2", 3) == "" and M.image_url("dnipro-cek", "GPV3.2", 3) == "", "без картинки")
 check(M.image_url("oe/Zhytomyroblenergo", "GPV2.1", 9, "changes", True).endswith("images/Zhytomyroblenergo/gpv-2-1-emergency.png?v=9"), "oe/…: картинка джерела")
 check(M.attention_hash("") == "2" and M.attention_hash("a") != M.attention_hash("b"), "хеш оголошення")
+
+# нагадування
+W = 15 * 60
+dd = days(slots((20, 28)))                       # відключення 10:00-14:00
+t_ = D0 + 9 * 3600 + 50 * 60                     # 09:50
+r = M.reminders(t_, dd, True, W, 0, 0)
+check(len(r) == 1 and r[0][0] == "start" and r[0][1] == D0 + 10 * 3600 and "Через 10 хв планове відключення" in r[0][2]["text"] and "🗓 10:00 - 14:00" in r[0][2]["text"], "нагадування про відключення за 10 хв")
+check(M.reminders(t_, dd, True, W, D0 + 10 * 3600, 0) == [], "вже надіслане нагадування не повторюється")
+check(M.reminders(D0 + 9 * 3600 + 30 * 60, dd, True, W, 0, 0) == [], "за 30 хв ще рано")
+check(M.reminders(t_, dd, False, W, 0, 0) == [], "світла немає й відключення ще не почалось: нагадування про світло немає")
+r = M.reminders(D0 + 13 * 3600 + 45 * 60, dd, False, W, 0, 0)
+check(len(r) == 1 and r[0][0] == "restore" and "Через 15 хв за графіком має з'явитись світло" in r[0][2]["text"] and "Очікуємо о 14:00" in r[0][2]["text"], "нагадування про світло")
+check(M.reminders(D0 + 13 * 3600 + 45 * 60, dd, True, W, 0, 0) == [], "світло є: нагадування про світло не потрібне")
+dd2 = days(slots(), slots((4, 8)))               # завтра 02:00-04:00
+r = M.reminders(D0 + 86400 + 1 * 3600 + 50 * 60, [{"ts": D0 + 86400, "slots": slots((4, 8))}, {"ts": D0 + 2 * 86400, "slots": slots()}], True, W, 0, 0)
+check(len(r) == 1 and "Через 10 хв" in r[0][2]["text"] and "🗓 02:00 - 04:00" in r[0][2]["text"], "нагадування наступної доби о 02:00")
+check(M.reminders(D0 + 23 * 3600 + 50 * 60, dd2, True, W, 0, 0) == [], "завтрашнє відключення о 02:00 ще далеко")
+check(M.reminders(NOW, [], True, W, 0, 0) == [], "без графіка нагадувань немає")
 print("fails =", fails)
 sys.exit(1 if fails else 0)

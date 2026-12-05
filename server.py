@@ -47,6 +47,8 @@ DEFAULTS = {
     "insecure_cookies": False,           # True лише для локальних тестів без HTTPS
     "schedule_base": "https://raw.githubusercontent.com/AlexSoft132/outage-data/main/",   # сховище графіків (data/<код>.json), те саме, що в прошивці
     "telegram_bot_token": "",            # токен спільного бота проєкту (лише тут; у панель і логи не потрапляє)
+    "remind_before_min": 15,             # за скільки хвилин нагадувати про початок/кінець планового відключення
+    "remind_delete_min": 20,             # через скільки хвилин видаляти нагадування з чату
     "schedule_interval": 300,            # як часто сервер перезавантажує графіки, секунд
 }
 
@@ -661,41 +663,116 @@ def tg_dispatch_link(chat_id, state, days, fetched_at, region, group, cfgs, att_
     return state
 
 
+def tg_server_links():
+    """Усі чати плат у режимі «сервер», для яких є графік: (id_плати, налаштування, регіон, група, кеш, оголошення, chat_id)."""
+    for dev in q("SELECT id, settings, power, last_seen FROM devices"):
+        if tg_sender_mode(dev["id"]) != "server":
+            continue
+        try:
+            cfgs = json.loads(dev["settings"] or "{}")
+        except ValueError:
+            continue
+        region, group = cfgs.get("outage_region"), cfgs.get("outage_group")
+        if not (isinstance(region, str) and isinstance(group, str) and region != "off"
+                and SCHED_RE_REGION.match(region) and SCHED_RE_GROUP.match(group)):
+            continue
+        links = q("SELECT chat_id FROM tg_links WHERE device_id=?", (dev["id"],))
+        c = q("SELECT fetched_at, days FROM sched_cache WHERE region=? AND grp=?", (region, group), one=True)
+        if not links or not c:
+            continue
+        rg = q("SELECT attention FROM sched_regions WHERE region=?", (region,), one=True)
+        for l in links:
+            yield dev, cfgs, region, group, c, (rg["attention"] if rg else "") or "", l["chat_id"]
+
+
+def tg_load_state(device_id, chat_id):
+    row = q("SELECT state FROM tg_state WHERE device_id=? AND chat_id=?", (device_id, chat_id), one=True)
+    try:
+        return json.loads(row["state"]) if row else {}
+    except ValueError:
+        return {}
+
+
+def tg_save_state(device_id, chat_id, state):
+    q("INSERT INTO tg_state(device_id, chat_id, state) VALUES(?,?,?) "
+      "ON CONFLICT(device_id, chat_id) DO UPDATE SET state=excluded.state", (device_id, chat_id, json.dumps(state)))
+
+
 def tg_dispatch():
     """Для плат з режимом «сервер» надсилає у привʼязані чати зміни графіка та щоденний графік."""
     if not CFG.get("telegram_bot_token"):
         return
     with TG_LOCK:
         t = now()
-        for dev in q("SELECT id, settings FROM devices"):
-            if tg_sender_mode(dev["id"]) != "server":
-                continue
+        for dev, cfgs, region, group, c, att, chat in tg_server_links():
             try:
-                cfgs = json.loads(dev["settings"] or "{}")
-            except ValueError:
+                ns = tg_dispatch_link(chat, tg_load_state(dev["id"], chat), json.loads(c["days"]), c["fetched_at"], region, group, cfgs, att, t)
+            except Exception as e:
+                sys.stderr.write("tg_dispatch: %s\n" % e.__class__.__name__)
                 continue
-            region, group = cfgs.get("outage_region"), cfgs.get("outage_group")
-            if not (isinstance(region, str) and isinstance(group, str) and region != "off"
-                    and SCHED_RE_REGION.match(region) and SCHED_RE_GROUP.match(group)):
-                continue
-            links = q("SELECT chat_id FROM tg_links WHERE device_id=?", (dev["id"],))
-            c = q("SELECT fetched_at, days FROM sched_cache WHERE region=? AND grp=?", (region, group), one=True)
-            if not links or not c:
-                continue
-            rg = q("SELECT attention FROM sched_regions WHERE region=?", (region,), one=True)
-            days = json.loads(c["days"])
-            for l in links:
-                row = q("SELECT state FROM tg_state WHERE device_id=? AND chat_id=?", (dev["id"], l["chat_id"]), one=True)
-                try:
-                    state = json.loads(row["state"]) if row else {}
-                    ns = tg_dispatch_link(l["chat_id"], state, days, c["fetched_at"], region, group, cfgs,
-                                          (rg["attention"] if rg else "") or "", t)
-                except Exception as e:
-                    sys.stderr.write("tg_dispatch: %s\n" % e.__class__.__name__)
-                    continue
-                if ns is not None:
-                    q("INSERT INTO tg_state(device_id, chat_id, state) VALUES(?,?,?) "
-                      "ON CONFLICT(device_id, chat_id) DO UPDATE SET state=excluded.state", (dev["id"], l["chat_id"], json.dumps(ns)))
+            if ns is not None:
+                tg_save_state(dev["id"], chat, ns)
+
+
+def tg_remind():
+    """Раз на хвилину: нагадування за N хвилин до початку/кінця планового відключення і видалення старих нагадувань."""
+    if not CFG.get("telegram_bot_token"):
+        return
+    window = int(CFG["remind_before_min"]) * 60
+    ttl = int(CFG["remind_delete_min"]) * 60
+    with TG_LOCK:
+        t = now()
+        for dev, cfgs, region, group, c, att, chat in tg_server_links():
+            try:
+                state = tg_load_state(dev["id"], chat)
+                changed = False
+                rest = []
+                for mid_, at in state.get("del", []):          # видаляємо нагадування, яким вийшов термін
+                    if at <= t:
+                        try:
+                            tg_call("deleteMessage", {"chat_id": chat, "message_id": mid_})
+                        except TgError as e:
+                            if e.code in (0, 429) or e.code >= 500:
+                                rest.append([mid_, at + 60])
+                    else:
+                        rest.append([mid_, at])
+                if rest != state.get("del", []):
+                    state["del"] = rest
+                    changed = True
+                fresh = dev["last_seen"] and t - dev["last_seen"] <= CFG["online_after"] and dev["power"] in (0, 1)
+                if fresh:
+                    for kind, ts, m in schedmsg.reminders(t, json.loads(c["days"]), dev["power"] == 1, window,
+                                                          state.get("remind_start", 0), state.get("remind_restore", 0)):
+                        key = "remind_start" if kind == "start" else "remind_restore"
+                        try:
+                            new_id = tg_send_msg(chat, m)
+                        except TgError as e:
+                            if e.code in (0, 429) or e.code >= 500:
+                                continue                           # повторимо за хвилину
+                            state["last_error"], state["last_error_at"] = str(e), t
+                            state[key] = ts
+                            changed = True
+                            continue
+                        state[key] = ts
+                        state["last_ok"] = t
+                        state.pop("last_error", None)
+                        if new_id:
+                            state.setdefault("del", []).append([new_id, t + ttl])
+                        changed = True
+                if changed:
+                    tg_save_state(dev["id"], chat, state)
+            except Exception as e:
+                sys.stderr.write("tg_remind: %s\n" % e.__class__.__name__)
+
+
+def tg_remind_loop():
+    time.sleep(20)
+    while True:
+        try:
+            tg_remind()
+        except Exception as e:
+            sys.stderr.write("tg_remind_loop: %s\n" % e.__class__.__name__)
+        time.sleep(60)
 
 
 def tg_info(device_id):
@@ -1284,6 +1361,7 @@ def cmd_run():
     p = serve(PanelHandler, CFG["panel_port"])
     threading.Thread(target=sched_loop, daemon=True).start()
     threading.Thread(target=tg_loop, daemon=True).start()
+    threading.Thread(target=tg_remind_loop, daemon=True).start()
     print(f"API  http://{CFG['bind']}:{CFG['api_port']}  ({CFG['api_host']})", flush=True)
     print(f"Панель http://{CFG['bind']}:{CFG['panel_port']}  ({CFG['panel_host']})", flush=True)
     try:

@@ -296,3 +296,72 @@ def detect_changes(st, now, days, group, region, image_mode="weekly", replace=Tr
     st["struck"] = [nst[0] if replace else [], nst[1] if replace else []]
     st["prev"] = (keep[0] + keep[1]) if (have[0] or have[1]) else None
     return out, st
+
+
+# ----------------------------------------------------------------------------- нагадування за N хвилин
+def timeline(days, now):
+    """96 слотів: сьогодні (0..47) + завтра (48..95); 3 - невідомо. None, якщо немає графіка на сьогодні."""
+    d0, d1 = pick_days(days, now)
+    if not d0:
+        return None
+    tl = [3] * 96
+    for off, d in ((0, d0), (48, d1)):
+        if d:
+            for i, c in enumerate(d["slots"]):
+                tl[off + i] = int(c)
+    return tl
+
+
+def next_outage(tl, cur):
+    """Початок і кінець найближчого планового відключення після поточного слота: (i, e) або None."""
+    i = cur
+    while i < 96 and tl[i] == 1:
+        i += 1
+    while i < 96 and tl[i] != 1:
+        i += 1
+    if i >= 96:
+        return None
+    e = i
+    while e < 96 and tl[e] == 1:
+        e += 1
+    return i, e
+
+
+def expected_restore(tl, cur):
+    """Індекс слота, з якого має зʼявитись світло, якщо зараз (або наступного слота) відключення за графіком; інакше None."""
+    i = cur
+    if tl[i] != 1 and i + 1 < 96 and tl[i + 1] == 1:
+        i += 1
+    if tl[i] != 1:
+        return None
+    e = i
+    while e < 96 and tl[e] == 1:
+        e += 1
+    return e
+
+
+def reminders(now, days, power_on, window, done_start, done_restore):
+    """Нагадування, які пора надіслати. Повертає список (вид, мітка_часу, повідомлення), вид: "start" або "restore"."""
+    tl = timeline(days, now)
+    if tl is None:
+        return []
+    mid = kyiv_midnight(now)
+    cur = min(95, max(0, (now - mid) // 1800))
+    out = []
+    if power_on:
+        n = next_outage(tl, cur)
+        if n:
+            st = mid + n[0] * 1800
+            if now < st <= now + window and done_start != st:
+                when = ("завтра " if n[0] >= 48 else "") + slot_time(n[0]) + " - " + slot_time(n[1])
+                out.append(("start", st, {"img": "", "sched": False,
+                            "text": "⏰ <b>Через %d хв планове відключення</b>\n\n🗓 %s\n" % ((st - now + 59) // 60, when)}))
+    else:
+        e = expected_restore(tl, cur)
+        if e is not None:
+            rt = mid + e * 1800
+            if now < rt <= now + window and done_restore != rt:
+                when = slot_time(e) + (" (завтра)" if e > 48 else "")
+                out.append(("restore", rt, {"img": "", "sched": False,
+                            "text": "⏰ <b>Через %d хв за графіком має з'явитись світло</b>\n\n🗓 Очікуємо о %s\n" % ((rt - now + 59) // 60, when)}))
+    return out
