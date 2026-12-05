@@ -26,6 +26,9 @@ th{color:var(--mut);font-weight:600;font-size:12px}.tw{overflow-x:auto}
 .modal[hidden]{display:none}.mbox{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;width:100%;max-width:560px}
 .mbox label{display:block;margin:10px 0 3px;font-weight:600}.mbox select,.mbox input{width:100%}.mbox .note{color:var(--mut);font-size:12px;margin-top:2px}
 .mbox h3{margin:14px 0 0;font-size:13px;color:var(--mut);text-transform:uppercase}
+#tabs{display:flex;gap:6px;margin:0 0 14px}#tabs button{background:transparent;color:var(--tx);border-color:var(--line)}#tabs button.on{background:var(--acc);border-color:var(--acc);color:#fff}
+.bar{display:flex;height:8px;gap:1px;margin:3px 0 2px;min-width:180px}.bar i{flex:1;background:var(--ok);opacity:.75}.bar i.o{background:var(--bad);opacity:1}.bar i.m{background:#e0a800;opacity:1}
+.day{margin-bottom:8px;font-size:12px}.day b{font-weight:600}
 #login{max-width:340px;margin:60px auto}#login input{width:100%;margin-bottom:8px}
 </style>
 </head>
@@ -40,7 +43,9 @@ th{color:var(--mut);font-weight:600;font-size:12px}.tw{overflow-x:auto}
 
 <div id="app" hidden>
   <div class="row"><h1 style="margin:0;flex:1">Light Watcher: плати</h1><span id="sum" class="mut"></span><button class="sec" id="logout">Вийти</button></div>
+  <div id="tabs"><button id="tb_boards" class="on">Плати</button><button id="tb_sched">Графіки</button></div>
 
+<div id="tab_boards">
   <div class="card">
     <h2>Дії для вибраних плат</h2>
     <div class="row">
@@ -85,6 +90,31 @@ th{color:var(--mut);font-weight:600;font-size:12px}.tw{overflow-x:auto}
     <h2>Останні команди</h2>
     <table><thead><tr><th>Час</th><th>Плата</th><th>Команда</th><th>Статус</th><th>Результат</th></tr></thead><tbody id="cmds"></tbody></table>
   </div>
+</div>
+
+<div id="tab_sched" hidden>
+  <div class="card">
+    <h2>Додати групу вручну</h2>
+    <div class="row">
+      <select id="sg_region"></select>
+      <input id="sg_rcustom" placeholder="kyiv-region, oe/&lt;ім’я&gt; або vn/&lt;ім’я&gt;" size="26" hidden>
+      <select id="sg_group"></select>
+      <button id="sg_add">Додати</button>
+      <button class="sec" id="sg_refresh">Оновити всі зараз</button>
+    </div>
+    <div class="mut">Сервер сам завантажує графіки для груп, які вказані на платах, і для доданих тут. Додайте групу, де ще немає ваших плат, щоб графік уже був на сервері.</div>
+    <div id="sg_msg" class="msg"></div>
+  </div>
+  <div class="card tw">
+    <h2>Групи</h2>
+    <table><thead><tr><th>Регіон</th><th>Черга</th><th>Плат</th><th>Оновлено</th><th>Графік (червоне = немає світла, жовте = можливо)</th><th></th></tr></thead><tbody id="sg_rows"></tbody></table>
+    <div id="sg_empty" class="mut" hidden>Поки немає жодної групи.</div>
+  </div>
+  <div class="card tw">
+    <h2>Джерела даних</h2>
+    <table><thead><tr><th>Регіон</th><th>Стан</th><th>Остання перевірка</th><th>Оголошення оператора</th><th></th></tr></thead><tbody id="sg_regs"></tbody></table>
+  </div>
+</div>
 </div>
 
 <div id="cfgm" class="modal" hidden>
@@ -268,6 +298,103 @@ th{color:var(--mut);font-weight:600;font-size:12px}.tw{overflow-x:auto}
     }, Promise.resolve()).then(function () { msg('cfgmsg', 'У чергу додано змін: ' + jobs.length); refresh(); setTimeout(function () { $('cfgm').hidden = true; }, 1200); })
       .catch(function (e) { msg('cfgmsg', e.message, true); });
   };
+
+  // ---- вкладки і графіки
+  var tab = 'boards', sched = null;
+  function setTab(t) {
+    tab = t;
+    $('tab_boards').hidden = t !== 'boards'; $('tab_sched').hidden = t !== 'sched';
+    $('tb_boards').className = t === 'boards' ? 'on' : ''; $('tb_sched').className = t === 'sched' ? 'on' : '';
+    try { history.replaceState(null, '', t === 'sched' ? '#sched' : '#'); } catch (e) {}
+    if (t === 'sched') loadSched();
+  }
+  $('tb_boards').onclick = function () { setTab('boards'); };
+  $('tb_sched').onclick = function () { setTab('sched'); };
+  function hm(m) { return ('0' + Math.floor(m / 60)).slice(-2) + ':' + ('0' + (m % 60)).slice(-2); }
+  function runs(slots, v) {
+    var out = [], i = 0;
+    while (i < 48) { if (+slots[i] === v) { var j = i; while (j < 48 && +slots[j] === v) j++; out.push(hm(i * 30) + '–' + hm(j * 30)); i = j; } else i++; }
+    return out;
+  }
+  function dayLabel(ts) {
+    try { return new Date(ts * 1000).toLocaleDateString('uk-UA', { timeZone: 'Europe/Kyiv', weekday: 'short', day: '2-digit', month: '2-digit' }); }
+    catch (e) { return new Date(ts * 1000).toLocaleDateString('uk-UA', { weekday: 'short', day: '2-digit', month: '2-digit' }); }
+  }
+  function loadSched() {
+    api('GET', '/admin/api/schedules').then(function (j) { sched = j; renderSched(); }).catch(function (e) { if (/login/.test(e.message)) showLogin(); });
+  }
+  function renderSched() {
+    var names = {}; sched.regions.forEach(function (r) { names[r.region] = r.name; });
+    var tb = $('sg_rows'); tb.textContent = '';
+    $('sg_empty').hidden = sched.groups.length > 0;
+    sched.groups.forEach(function (g) {
+      var tr = el('tr');
+      var c0 = el('td'); c0.appendChild(el('div', names[g.region] || g.region)); c0.appendChild(el('div', g.region, 'mut')); tr.appendChild(c0);
+      tr.appendChild(el('td', g.group.replace('GPV', '')));
+      var c2 = el('td', String(g.boards)); if (g.manual) c2.appendChild(el('div', 'додано вручну', 'mut')); tr.appendChild(c2);
+      tr.appendChild(el('td', g.fetched_at ? ago(Math.max(0, Math.round(Date.now() / 1000) - g.fetched_at)) : 'ще не завантажено', g.fetched_at ? '' : 'err'));
+      var c4 = el('td');
+      if (!g.days.length) c4.appendChild(el('span', 'Немає даних для цієї групи', 'mut'));
+      g.days.slice(-3).forEach(function (d) {
+        var box = el('div', null, 'day');
+        var off = runs(d.slots, 1), mb = runs(d.slots, 2);
+        var h = el('div'); h.appendChild(el('b', dayLabel(d.ts) + ': '));
+        h.appendChild(document.createTextNode(off.length ? off.join(', ') : 'без відключень'));
+        if (mb.length) h.appendChild(el('span', ' · можливо: ' + mb.join(', '), 'mut'));
+        box.appendChild(h);
+        var bar = el('div', null, 'bar');
+        for (var i = 0; i < 48; i++) { var c = el('i'); if (d.slots[i] === '1') c.className = 'o'; else if (d.slots[i] === '2') c.className = 'm'; c.title = hm(i * 30); bar.appendChild(c); }
+        box.appendChild(bar); c4.appendChild(box);
+      });
+      tr.appendChild(c4);
+      var c5 = el('td');
+      var rf = el('button', 'Оновити', 'sec'); rf.onclick = function () { rf.disabled = true; api('POST', '/admin/api/schedules/refresh', { region: g.region }).then(loadSched).catch(function (e) { msg('sg_msg', e.message, true); rf.disabled = false; }); };
+      c5.appendChild(rf);
+      if (g.manual) {
+        c5.appendChild(document.createTextNode(' '));
+        var dl = el('button', 'Прибрати', 'sec'); dl.onclick = function () {
+          if (!confirm('Прибрати групу ' + g.group + ' (' + g.region + ') зі списку?' + (g.boards ? ' Плати з цією групою все одно лишаться в списку.' : ''))) return;
+          api('POST', '/admin/api/schedules/delete', { region: g.region, group: g.group }).then(loadSched).catch(function (e) { msg('sg_msg', e.message, true); });
+        };
+        c5.appendChild(dl);
+      }
+      tr.appendChild(c5); tb.appendChild(tr);
+    });
+    var rb = $('sg_regs'); rb.textContent = '';
+    sched.regions.forEach(function (r) {
+      var tr = el('tr');
+      var c0 = el('td'); c0.appendChild(el('div', r.name || r.region)); c0.appendChild(el('div', r.region, 'mut')); tr.appendChild(c0);
+      var c1 = el('td'); c1.appendChild(el('span', '', 'dot' + (r.ok ? ' on' : ''))); c1.appendChild(document.createTextNode(r.ok ? 'завантажено' : (r.error || 'ще не перевірено'))); tr.appendChild(c1);
+      tr.appendChild(el('td', r.checked_at ? fmtTime(r.checked_at) : '—'));
+      var c3 = el('td', r.attention || '—', 'mut'); c3.style.whiteSpace = 'pre-line'; c3.style.fontSize = '12px'; tr.appendChild(c3);
+      var c4 = el('td'); var rr = el('button', 'Оновити', 'sec'); rr.onclick = function () { rr.disabled = true; api('POST', '/admin/api/schedules/refresh', { region: r.region }).then(loadSched).catch(function (e) { msg('sg_msg', e.message, true); rr.disabled = false; }); };
+      c4.appendChild(rr); tr.appendChild(c4); rb.appendChild(tr);
+    });
+  }
+  function initSchedForm() {
+    var sr = $('sg_region'); sr.textContent = '';
+    REGIONS.forEach(function (r) { if (r[0] === 'off') return; var o = el('option', r[1]); o.value = r[0]; sr.appendChild(o); });
+    var oc = el('option', 'Інший…'); oc.value = '__custom'; sr.appendChild(oc);
+    sr.onchange = function () { $('sg_rcustom').hidden = sr.value !== '__custom'; };
+    var sgp = $('sg_group'); sgp.textContent = '';
+    GROUPS.forEach(function (g) { var o = el('option', g[1]); o.value = g[0]; sgp.appendChild(o); });
+  }
+  $('sg_add').onclick = function () {
+    var region = $('sg_region').value; if (region === '__custom') region = $('sg_rcustom').value.trim();
+    if (!/^(?:(?:oe|vn)\/[A-Za-z0-9_-]{3,50}|[a-z0-9-]{2,40})$/.test(region)) return msg('sg_msg', 'Некоректний регіон', true);
+    var b = $('sg_add'); b.disabled = true; msg('sg_msg', 'Завантажую графік…');
+    api('POST', '/admin/api/schedules/add', { region: region, group: $('sg_group').value }).then(function () {
+      msg('sg_msg', 'Групу додано, графік завантажено'); loadSched();
+    }).catch(function (e) { msg('sg_msg', e.message, true); }).then(function () { b.disabled = false; });
+  };
+  $('sg_refresh').onclick = function () {
+    var b = $('sg_refresh'); b.disabled = true; msg('sg_msg', 'Оновлюю…');
+    api('POST', '/admin/api/schedules/refresh', {}).then(function (j) { msg('sg_msg', j.failed ? 'Не вдалося оновити регіонів: ' + j.failed : 'Оновлено', !!j.failed); loadSched(); })
+      .catch(function (e) { msg('sg_msg', e.message, true); }).then(function () { b.disabled = false; });
+  };
+  setInterval(function () { if (tab === 'sched' && !$('app').hidden) loadSched(); }, 30000);
+  initSchedForm();
+  if (location.hash === '#sched') setTimeout(function () { setTab('sched'); }, 0);
   boot();
 })();
 </script>

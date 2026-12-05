@@ -160,6 +160,61 @@ for i in range(6):
     PAN("POST", "/admin/api/login", {"password": "nope", "totp": "123456"}, jar=http.cookiejar.CookieJar())
 check(PAN("POST", "/admin/api/login", {"password": "nope", "totp": "123456"}, jar=http.cookiejar.CookieJar())[0] == 429, "блокування після 5 невдалих спроб")
 
+
+# --- графіки відключень
+def _hours(**kw):
+    h = {str(i): "yes" for i in range(1, 25)}
+    for k, v in kw.items():
+        h[k.lstrip("h")] = v
+    return h
+SAMPLE = {"regionAffiliation": "Тест (ДТЕК)", "attention": {"text": "Увага!"},
+          "fact": {"data": {"1796421600": {"GPV3.2": _hours(h2="no", h3="first", h4="maybe"), "GPV1.1": _hours()},
+                             "1796508000": {"GPV3.2": _hours(h1="second")}}}}
+fetched = []
+def fake_get(url, limit=0):
+    fetched.append(url)
+    if url.endswith("/data/broken.json"):
+        raise OSError("HTTP Error 404")
+    return json.dumps(SAMPLE).encode()
+S.http_get = fake_get
+check(PAN("GET", "/admin/api/schedules")[0] == 401, "графіки без входу недоступні")
+code, r = PAN("GET", "/admin/api/schedules", jar=jar)
+check(code == 200 and r["groups"] == [] or all(g["boards"] > 0 for g in r["groups"]), "без доданих груп у списку лише групи плат")
+check(PAN("POST", "/admin/api/schedules/add", {"region": "kyiv", "group": "GPV3.2"}, jar=jar)[0] == 403, "додавання групи без CSRF відхиляється")
+check(PAN("POST", "/admin/api/schedules/add", {"region": "../x", "group": "GPV3.2"}, headers=CS, jar=jar)[0] == 400, "некоректний регіон")
+check(PAN("POST", "/admin/api/schedules/add", {"region": "off", "group": "GPV3.2"}, headers=CS, jar=jar)[0] == 400, "регіон off не додається")
+check(PAN("POST", "/admin/api/schedules/add", {"region": "kyiv", "group": "3.2"}, headers=CS, jar=jar)[0] == 400, "некоректна група")
+code, r = PAN("POST", "/admin/api/schedules/add", {"region": "kyiv", "group": "GPV9.9"}, headers=CS, jar=jar)
+check(code == 400 and "GPV3.2" in r["error"], "групи немає в джерелі: помилка зі списком наявних")
+code, r = PAN("POST", "/admin/api/schedules/add", {"region": "broken", "group": "GPV3.2"}, headers=CS, jar=jar)
+check(code == 400 and "404" in r["error"], "помилка завантаження регіону повертається")
+check(S.q("SELECT COUNT(*) c FROM sched_groups", one=True)["c"] == 0, "невдалі додавання нічого не зберігають")
+code, r = PAN("POST", "/admin/api/schedules/add", {"region": "kyiv", "group": "GPV3.2"}, headers=CS, jar=jar)
+check(code == 200 and fetched[-1].endswith("/data/kyiv.json"), "група додана, файл завантажено з data/<регіон>.json")
+code, r = PAN("GET", "/admin/api/schedules", jar=jar)
+g = [x for x in r["groups"] if x["region"] == "kyiv" and x["group"] == "GPV3.2"]
+check(g and g[0]["manual"] and len(g[0]["days"]) == 2, "у списку є додана група з двома добами")
+sl = g[0]["days"][0]["slots"]
+check(len(sl) == 48 and sl[2:4] == "11" and sl[4:6] == "10" and sl[6:8] == "22" and sl[0:2] == "00", "слоти: no=11, first=10, maybe=22, yes=00")
+check(g[0]["days"][1]["slots"][0:2] == "01", "second = друга половина години")
+check(r["regions"] and r["regions"][0]["name"] == "Тест (ДТЕК)" and r["regions"][0]["attention"] == "Увага!" and r["regions"][0]["ok"], "відомості про регіон")
+SAMPLE["fact"]["data"]["1796421600"]["GPV3.2"]["2"] = "yes"
+check(PAN("POST", "/admin/api/schedules/refresh", {"region": "kyiv"}, headers=CS, jar=jar)[0] == 200, "ручне оновлення")
+r = PAN("GET", "/admin/api/schedules", jar=jar)[1]
+check([x for x in r["groups"] if x["group"] == "GPV3.2"][0]["days"][0]["slots"][2:4] == "00", "після оновлення графік змінився")
+# група, яку вказано на платі, відстежується автоматично
+S.q("UPDATE devices SET settings=? WHERE mac='AA:BB:CC:DD:EE:11'", (json.dumps({"outage_region": "lviv", "outage_group": "GPV1.1"}),))
+S.sched_refresh()
+r = PAN("GET", "/admin/api/schedules", jar=jar)[1]
+a = [x for x in r["groups"] if x["region"] == "lviv"]
+check(a and not a[0]["manual"] and a[0]["boards"] == 1 and a[0]["days"], "групи з налаштувань плат додаються автоматично")
+S.q("UPDATE devices SET settings=? WHERE mac='AA:BB:CC:DD:EE:11'", (json.dumps({"outage_region": "off", "outage_group": "GPV1.1"}),))
+check(not [x for x in PAN("GET", "/admin/api/schedules", jar=jar)[1]["groups"] if x["region"] in ("off",)], "регіон off не відстежується")
+S.sched_refresh()
+check(S.q("SELECT COUNT(*) c FROM sched_cache WHERE region='lviv'", one=True)["c"] == 0, "кеш невикористаних груп прибирається")
+check(PAN("POST", "/admin/api/schedules/delete", {"region": "kyiv", "group": "GPV3.2"}, headers=CS, jar=jar)[0] == 200
+      and not [x for x in PAN("GET", "/admin/api/schedules", jar=jar)[1]["groups"] if x["region"] == "kyiv"], "ручну групу можна прибрати")
+
 # --- забути плату
 check(PAN("POST", "/admin/api/device", {"id": did, "action": "forget"}, headers=CS, jar=jar)[0] == 200, "плату видалено")
 check(API("POST", "/v1/heartbeat", {}, headers=H)[0] == 401, "після видалення старий токен недійсний")

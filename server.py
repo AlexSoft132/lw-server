@@ -22,6 +22,7 @@ import struct
 import sys
 import threading
 import time
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -41,6 +42,8 @@ DEFAULTS = {
     "panel_ip_allow": [],                # порожній список = без обмеження; інакше лише ці IP/префікси
     "max_firmware_bytes": 4 * 1024 * 1024,
     "insecure_cookies": False,           # True лише для локальних тестів без HTTPS
+    "schedule_base": "https://raw.githubusercontent.com/AlexSoft132/outage-data/main/",   # сховище графіків (data/<код>.json), те саме, що в прошивці
+    "schedule_interval": 600,            # як часто сервер перезавантажує графіки, секунд
 }
 
 CHIPS = ("c3", "s3", "c6")
@@ -109,6 +112,10 @@ def db():
         CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, at INTEGER, who TEXT, what TEXT);
         CREATE TABLE IF NOT EXISTS ratelimit(bucket TEXT, at INTEGER);
         CREATE INDEX IF NOT EXISTS rl ON ratelimit(bucket, at);
+        CREATE TABLE IF NOT EXISTS sched_groups(region TEXT NOT NULL, grp TEXT NOT NULL, added_at INTEGER, PRIMARY KEY(region, grp));
+        CREATE TABLE IF NOT EXISTS sched_cache(region TEXT NOT NULL, grp TEXT NOT NULL, fetched_at INTEGER, days TEXT DEFAULT '[]', PRIMARY KEY(region, grp));
+        CREATE TABLE IF NOT EXISTS sched_regions(region TEXT PRIMARY KEY, checked_at INTEGER, fetched_at INTEGER, ok INTEGER DEFAULT 0,
+          error TEXT DEFAULT '', name TEXT DEFAULT '', attention TEXT DEFAULT '', groups TEXT DEFAULT '[]');
         """)
     return _DB
 
@@ -275,6 +282,185 @@ def validate_command(ctype, args):
             return None, "такої прошивки немає"
         return {"chip": chip, "version": ver, "md5": fw["md5"]}, None
     return {}, None
+
+
+# ----------------------------------------------------------------------------- графіки відключень
+# Сервер тримає актуальні графіки для всіх груп, які або вказані на платах, або додані вручну (вкладка «Графіки»).
+# Джерело те саме, що й у прошивки: JSON fact.data[доба][GPVx.y][година 1..24].
+SCHED_RE_GROUP = SETTINGS["outage_group"]
+SCHED_RE_REGION = SETTINGS["outage_region"]
+SCHED_STATUS = {"yes": (0, 0), "no": (1, 1), "first": (1, 0), "second": (0, 1), "maybe": (2, 2), "mfirst": (2, 0), "msecond": (0, 2)}
+SCHED_SWAP = {"first": "second", "second": "first", "mfirst": "msecond", "msecond": "mfirst"}
+SCHED_MAX_MANUAL = 300
+SCHED_LOCK = threading.Lock()      # одне оновлення за раз
+
+
+def sched_url(region):
+    if region.startswith("oe/"):
+        return "https://raw.githubusercontent.com/yaroslav2901/OE_OUTAGE_DATA/main/data/%s.json" % region[3:]
+    if region.startswith("vn/"):
+        return "https://raw.githubusercontent.com/vn-progr/gpv-voe-vinnytsia/main/data/%s.json" % region[3:]
+    return CFG["schedule_base"].rstrip("/") + "/data/%s.json" % region
+
+
+def http_get(url, limit=3_000_000):
+    req = urllib.request.Request(url, headers={"User-Agent": "lw-server"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        data = r.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("файл завеликий")
+    return data
+
+
+def sched_slots(hours, swap):
+    """48 півгодинних слотів рядком: 0 - світло є, 1 - немає за графіком, 2 - можливо."""
+    out = [0] * 48
+    for h, st in hours.items():
+        try:
+            n = int(h)
+        except (TypeError, ValueError):
+            continue
+        if not 1 <= n <= 24 or not isinstance(st, str):
+            continue
+        if swap:
+            st = SCHED_SWAP.get(st, st)
+        a, b = SCHED_STATUS.get(st, (0, 0))
+        out[(n - 1) * 2], out[(n - 1) * 2 + 1] = a, b
+    return "".join(map(str, out))
+
+
+def sched_load(region):
+    """Завантажує файл регіону. Повертає (json, None) або (None, текст помилки)."""
+    try:
+        d = json.loads(http_get(sched_url(region)))
+        data = d["fact"]["data"]
+        if not isinstance(data, dict):
+            raise ValueError("немає fact.data")
+        return d, None
+    except Exception as e:
+        msg = str(e) or e.__class__.__name__
+        return None, msg[:200]
+
+
+def sched_groups_in(d):
+    gs = set()
+    for day in d["fact"]["data"].values():
+        if isinstance(day, dict):
+            gs.update(g for g in day if isinstance(g, str) and SCHED_RE_GROUP.match(g))
+    return sorted(gs, key=lambda g: [int(x) for x in re.findall(r"\d+", g)])
+
+
+def sched_tracked():
+    """Усі відстежувані пари (регіон, група): додані вручну + вказані в налаштуваннях плат."""
+    out = {(r["region"], r["grp"]) for r in q("SELECT region, grp FROM sched_groups")}
+    for r in q("SELECT settings FROM devices"):
+        try:
+            st = json.loads(r["settings"] or "{}")
+        except ValueError:
+            continue
+        reg, grp = st.get("outage_region"), st.get("outage_group")
+        if isinstance(reg, str) and isinstance(grp, str) and reg != "off" and SCHED_RE_REGION.match(reg) and SCHED_RE_GROUP.match(grp):
+            out.add((reg, grp))
+    return out
+
+
+def sched_store(region, d):
+    t = now()
+    swap = region.startswith("vn/")
+    data = d["fact"]["data"]
+    avail = sched_groups_in(d)
+    for r, g in sched_tracked():
+        if r != region:
+            continue
+        days = []
+        for ts, day in data.items():
+            if ts.isdigit() and isinstance(day, dict) and isinstance(day.get(g), dict):
+                days.append({"ts": int(ts), "slots": sched_slots(day[g], swap)})
+        days.sort(key=lambda x: x["ts"])
+        if days:
+            q("INSERT INTO sched_cache(region, grp, fetched_at, days) VALUES(?,?,?,?) "
+              "ON CONFLICT(region, grp) DO UPDATE SET fetched_at=excluded.fetched_at, days=excluded.days", (region, g, t, json.dumps(days, separators=(",", ":"))))
+        else:
+            q("DELETE FROM sched_cache WHERE region=? AND grp=?", (region, g))
+    att = ""
+    if isinstance(d.get("attention"), dict):
+        att = str(d["attention"].get("text") or "")
+    elif isinstance(d.get("emergency"), dict) and d["emergency"].get("active"):
+        att = str(d["emergency"].get("summary") or d["emergency"].get("text") or "")
+    q("INSERT INTO sched_regions(region, checked_at, fetched_at, ok, error, name, attention, groups) VALUES(?,?,?,1,'',?,?,?) "
+      "ON CONFLICT(region) DO UPDATE SET checked_at=excluded.checked_at, fetched_at=excluded.fetched_at, ok=1, error='', "
+      "name=excluded.name, attention=excluded.attention, groups=excluded.groups",
+      (region, t, t, str(d.get("regionAffiliation") or "")[:80], att[:600], json.dumps(avail)))
+
+
+def sched_fail(region, err):
+    q("INSERT INTO sched_regions(region, checked_at, ok, error) VALUES(?,?,0,?) "
+      "ON CONFLICT(region) DO UPDATE SET checked_at=excluded.checked_at, ok=0, error=excluded.error", (region, now(), err))
+
+
+def sched_gc():
+    tr = sched_tracked()
+    for r in q("SELECT region, grp FROM sched_cache"):
+        if (r["region"], r["grp"]) not in tr:
+            q("DELETE FROM sched_cache WHERE region=? AND grp=?", (r["region"], r["grp"]))
+    regs = {r for r, _ in tr}
+    for r in q("SELECT region FROM sched_regions"):
+        if r["region"] not in regs:
+            q("DELETE FROM sched_regions WHERE region=?", (r["region"],))
+
+
+def sched_refresh(only=None):
+    """Оновлює графіки всіх відстежуваних регіонів (або одного). Повертає кількість регіонів із помилкою."""
+    bad = 0
+    with SCHED_LOCK:
+        sched_gc()
+        regions = sorted({r for r, _ in sched_tracked()})
+        for region in regions:
+            if only and region != only:
+                continue
+            d, err = sched_load(region)
+            if err:
+                sched_fail(region, err)
+                bad += 1
+            else:
+                sched_store(region, d)
+    return bad
+
+
+def sched_loop():
+    time.sleep(5)
+    while True:
+        try:
+            sched_refresh()
+        except Exception as e:
+            sys.stderr.write("sched_refresh: %r\n" % (e,))
+        time.sleep(max(60, int(CFG["schedule_interval"])))
+
+
+def sched_list():
+    manual = {(r["region"], r["grp"]) for r in q("SELECT region, grp FROM sched_groups")}
+    boards = {}
+    for r in q("SELECT settings FROM devices"):
+        try:
+            st = json.loads(r["settings"] or "{}")
+        except ValueError:
+            continue
+        k = (st.get("outage_region"), st.get("outage_group"))
+        boards[k] = boards.get(k, 0) + 1
+    cache = {(r["region"], r["grp"]): r for r in q("SELECT * FROM sched_cache")}
+    regs = {r["region"]: r for r in q("SELECT * FROM sched_regions")}
+    groups = []
+    for reg, grp in sorted(sched_tracked(), key=lambda k: (k[0], [int(x) for x in re.findall(r"\d+", k[1])])):
+        c = cache.get((reg, grp))
+        groups.append({"region": reg, "group": grp, "manual": (reg, grp) in manual, "boards": boards.get((reg, grp), 0),
+                       "fetched_at": c["fetched_at"] if c else None, "days": json.loads(c["days"]) if c else []})
+    regions = []
+    for reg in sorted({g["region"] for g in groups}):
+        r = regs.get(reg)
+        regions.append({"region": reg, "name": r["name"] if r else "", "ok": bool(r and r["ok"]), "error": r["error"] if r else "",
+                        "checked_at": r["checked_at"] if r else None, "fetched_at": r["fetched_at"] if r else None,
+                        "attention": r["attention"] if r else ""})
+    return {"groups": groups, "regions": regions, "interval": int(CFG["schedule_interval"])}
 
 
 # ----------------------------------------------------------------------------- базовий обробник
@@ -505,6 +691,10 @@ class PanelHandler(Base):
             if not self.need_auth():
                 return
             return self.send(200, [dict(r) for r in q("SELECT * FROM audit ORDER BY id DESC LIMIT 100")])
+        if u.path == "/admin/api/schedules":
+            if not self.need_auth():
+                return
+            return self.send(200, sched_list())
         self.send(404, {"error": "not found"})
 
     def do_POST(self):
@@ -528,6 +718,12 @@ class PanelHandler(Base):
                 return self.firmware_upload(u)
             if u.path == "/admin/api/firmware/delete":
                 return self.firmware_delete()
+            if u.path == "/admin/api/schedules/add":
+                return self.sched_add()
+            if u.path == "/admin/api/schedules/delete":
+                return self.sched_delete()
+            if u.path == "/admin/api/schedules/refresh":
+                return self.sched_refresh_now()
         except ValueError:
             return self.send(400, {"error": "bad request"})
         self.send(404, {"error": "not found"})
@@ -606,6 +802,56 @@ class PanelHandler(Base):
             return self.send(400, {"error": "action"})
         self.send(200, {"ok": True})
 
+    def sched_add(self):
+        if not self.need_auth(True):
+            return
+        d = self.read_json()
+        region, grp = d.get("region"), d.get("group")
+        if not (isinstance(region, str) and SCHED_RE_REGION.match(region)) or region == "off":
+            return self.send(400, {"error": "некоректний регіон"})
+        if not (isinstance(grp, str) and SCHED_RE_GROUP.match(grp)):
+            return self.send(400, {"error": "некоректна група (приклад: GPV3.2)"})
+        if q("SELECT COUNT(*) c FROM sched_groups", one=True)["c"] >= SCHED_MAX_MANUAL:
+            return self.send(400, {"error": "забагато доданих груп"})
+        if not rate_hit("sched-add", 30, 600):
+            return self.send(429, {"error": "забагато запитів, зачекайте кілька хвилин"})
+        with SCHED_LOCK:
+            data, err = sched_load(region)
+            if err:
+                sched_fail(region, err)
+                return self.send(400, {"error": "не вдалося завантажити регіон: " + err})
+            avail = sched_groups_in(data)
+            if grp not in avail:
+                return self.send(400, {"error": "у джерелі для цього регіону немає групи " + grp
+                                       + (" (є: " + ", ".join(avail[:40]) + ")" if avail else "")})
+            q("INSERT OR IGNORE INTO sched_groups(region, grp, added_at) VALUES(?,?,?)", (region, grp, now()))
+            sched_store(region, data)
+        audit("panel", f"schedule group add {region} {grp}")
+        self.send(200, {"ok": True})
+
+    def sched_delete(self):
+        if not self.need_auth(True):
+            return
+        d = self.read_json()
+        region, grp = d.get("region"), d.get("group")
+        if not isinstance(region, str) or not isinstance(grp, str):
+            return self.send(400, {"error": "region/group"})
+        q("DELETE FROM sched_groups WHERE region=? AND grp=?", (region, grp))
+        with SCHED_LOCK:
+            sched_gc()
+        audit("panel", f"schedule group delete {region} {grp}")
+        self.send(200, {"ok": True})
+
+    def sched_refresh_now(self):
+        if not self.need_auth(True):
+            return
+        d = self.read_json()
+        only = d.get("region") if isinstance(d.get("region"), str) else None
+        if not rate_hit("sched-refresh", 30, 600):
+            return self.send(429, {"error": "забагато оновлень, зачекайте кілька хвилин"})
+        bad = sched_refresh(only)
+        self.send(200, {"ok": True, "failed": bad})
+
     def firmware_upload(self, u):
         if not self.need_auth(True):
             return
@@ -680,6 +926,7 @@ def cmd_run():
         print("УВАГА: пароль адміністратора не задано (server.py set-admin): вхід у панель неможливий", file=sys.stderr)
     a = serve(ApiHandler, CFG["api_port"])
     p = serve(PanelHandler, CFG["panel_port"])
+    threading.Thread(target=sched_loop, daemon=True).start()
     print(f"API  http://{CFG['bind']}:{CFG['api_port']}  ({CFG['api_host']})", flush=True)
     print(f"Панель http://{CFG['bind']}:{CFG['panel_port']}  ({CFG['panel_host']})", flush=True)
     try:
