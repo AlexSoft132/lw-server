@@ -445,6 +445,20 @@ th{color:var(--mut);font-weight:600;font-size:12px}.tw{overflow-x:auto}
       else if (c.last_ok) wrap.appendChild(el('div', 'Остання відправка: ' + fmtTime(c.last_ok), 'mut'));
       box.appendChild(wrap);
     });
+    box.appendChild(el('h3', 'Район для оголошень оператора'));
+    var dinp = el('input'); dinp.type = 'text'; dinp.maxLength = 60; dinp.value = j.district || ''; dinp.placeholder = 'усі райони'; dinp.style.width = '260px';
+    if (j.region === 'kyiv-region') {
+      var dl = el('datalist'); dl.id = 'tgdistricts';
+      ['Білоцерківський', 'Бориспільський', 'Броварський', 'Бучанський', 'Вишгородський', 'Обухівський', 'Фастівський'].forEach(function (n) { var o = el('option'); o.value = n; dl.appendChild(o); });
+      box.appendChild(dl); dinp.setAttribute('list', 'tgdistricts');
+    }
+    var dbtn = el('button', 'Зберегти', 'sec');
+    dbtn.onclick = function () {
+      dbtn.disabled = true;
+      api('POST', '/admin/api/telegram/district', { device: tgDev.id, district: dinp.value.trim() }).then(function (x) { msg('tgmsg', x.district ? 'Оголошення лише для району: ' + x.district : 'Надходитимуть оголошення для всіх районів'); renderTg(x); }).catch(function (e) { msg('tgmsg', e.message, true); }).then(function () { dbtn.disabled = false; });
+    };
+    var drow = el('div', null, 'row'); drow.appendChild(dinp); drow.appendChild(dbtn); box.appendChild(drow);
+    box.appendChild(el('div', 'Оператор пише одне повідомлення на всю область. Якщо в тексті названо райони й вашого серед них немає, повідомлення не надсилається. Якщо районів не названо або поле порожнє, надсилається завжди. Кілька районів: через кому.' + (j.is_group || j.board_has_district ? '' : ' Плата на старій прошивці: фільтр діє, коли графіки надсилає сервер.'), 'note'));
     if (j.is_group) {
       box.appendChild(el('h3', 'Підписка на графік без плати'));
       box.appendChild(el('div', 'Графіки, закреслені години, щоденний графік і оголошення надсилає сервер. Нагадування: лише «через N хв відключення». Нагадування про світло немає, бо без плати стан світла невідомий.', 'note'));

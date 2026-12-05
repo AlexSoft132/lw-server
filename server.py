@@ -61,6 +61,7 @@ SETTINGS = {
     "daily_image": re.compile(r"^(days|weekly|none)$"),
     "schedule_messages": re.compile(r"^(replace|all)$"),
     "schedule_sender": re.compile(r"^(board|server)$"),
+    "outage_district": re.compile(r"^[A-Za-z\u0400-\u04FF ,;'-]{0,60}$"),
     "outage_region": re.compile(r"^(?:(?:oe|vn)/[A-Za-z0-9_-]{3,50}|[a-z0-9-]{2,40})$"),
     "outage_group": re.compile(r"^GPV\d{1,2}\.\d$"),
     "telegram_chat_id": re.compile(r"^-?\d{5,18}$"),
@@ -124,6 +125,7 @@ def db():
           PRIMARY KEY(device_id, chat_id));
         CREATE TABLE IF NOT EXISTS tg_gowners(id INTEGER PRIMARY KEY AUTOINCREMENT, region TEXT NOT NULL, grp TEXT NOT NULL, UNIQUE(region, grp));
         CREATE TABLE IF NOT EXISTS tg_sender(device_id INTEGER PRIMARY KEY, mode TEXT NOT NULL DEFAULT 'board');
+        CREATE TABLE IF NOT EXISTS tg_district(device_id INTEGER PRIMARY KEY, district TEXT NOT NULL DEFAULT '');
         CREATE TABLE IF NOT EXISTS tg_state(device_id INTEGER NOT NULL, chat_id INTEGER NOT NULL, state TEXT DEFAULT '{}', PRIMARY KEY(device_id, chat_id));
         CREATE TABLE IF NOT EXISTS sched_groups(region TEXT NOT NULL, grp TEXT NOT NULL, added_at INTEGER, PRIMARY KEY(region, grp));
         CREATE TABLE IF NOT EXISTS sched_cache(region TEXT NOT NULL, grp TEXT NOT NULL, fetched_at INTEGER, days TEXT DEFAULT '[]', PRIMARY KEY(region, grp));
@@ -645,6 +647,11 @@ def tg_send_msg(chat_id, m):
     return int(r.get("message_id", 0)) if isinstance(r, dict) else 0
 
 
+def tg_district_get(owner):
+    r = q("SELECT district FROM tg_district WHERE device_id=?", (owner,), one=True)
+    return r["district"] if r else ""
+
+
 def tg_sender_mode(device_id):
     r = q("SELECT mode FROM tg_sender WHERE device_id=?", (device_id,), one=True)
     return r["mode"] if r else "board"
@@ -666,7 +673,7 @@ def tg_dispatch_link(chat_id, state, days, fetched_at, region, group, cfgs, att_
     if "seen_att" not in state:
         state["seen_att"] = ah                    # перший запуск: оголошення лише запамʼятовуємо
     elif ah != state["seen_att"]:
-        if att_text:
+        if att_text and schedmsg.district_match(att_text, cfgs.get("outage_district", "")):
             msgs.append(schedmsg.attention_message(att_text))
             kinds.append("att")
         state["seen_att"] = ah
@@ -730,6 +737,8 @@ def tg_server_links():
         if not links or not c:
             continue
         rg = q("SELECT attention FROM sched_regions WHERE region=?", (region,), one=True)
+        if "outage_district" not in cfgs:                                  # стара прошивка: район зберігає сервер
+            cfgs["outage_district"] = tg_district_get(dev["id"])
         for l in links:
             yield dev["id"], cfgs, region, group, c, (rg["attention"] if rg else "") or "", l["chat_id"], dev["power"], fresh
     for g in q("SELECT id, region, grp FROM tg_gowners"):
@@ -739,7 +748,7 @@ def tg_server_links():
             continue
         rg = q("SELECT attention FROM sched_regions WHERE region=?", (g["region"],), one=True)
         for l in links:
-            yield -g["id"], {}, g["region"], g["grp"], c, (rg["attention"] if rg else "") or "", l["chat_id"], None, True
+            yield -g["id"], {"outage_district": tg_district_get(-g["id"])}, g["region"], g["grp"], c, (rg["attention"] if rg else "") or "", l["chat_id"], None, True
 
 
 def tg_load_state(device_id, chat_id):
@@ -831,6 +840,13 @@ def tg_remind_loop():
         time.sleep(60)
 
 
+def tg_owner_region(owner, cfgs):
+    if owner > 0:
+        return cfgs.get("outage_region", "") if isinstance(cfgs, dict) else ""
+    g = q("SELECT region FROM tg_gowners WHERE id=?", (-owner,), one=True)
+    return g["region"] if g else ""
+
+
 def tg_info(device_id):
     bot = TG_STATE["username"]
     tok = tg_token_for(device_id)
@@ -845,10 +861,13 @@ def tg_info(device_id):
                       "last_ok": st.get("last_ok"), "last_error": st.get("last_error", "")})
     dev = q("SELECT settings FROM devices WHERE id=?", (device_id,), one=True) if device_id > 0 else None
     try:
-        board_has = bool(dev) and "schedule_sender" in json.loads(dev["settings"] or "{}")
+        bcfg = json.loads(dev["settings"] or "{}") if dev else {}
     except (ValueError, TypeError):
-        board_has = False
-    return {"configured": bool(CFG.get("telegram_bot_token")), "bot": bot,
+        bcfg = {}
+    board_has = "schedule_sender" in bcfg
+    district = bcfg["outage_district"] if "outage_district" in bcfg else tg_district_get(device_id)
+    return {"district": district, "board_has_district": "outage_district" in bcfg, "region": tg_owner_region(device_id, bcfg),
+            "configured": bool(CFG.get("telegram_bot_token")), "bot": bot,
             "private_link": "https://t.me/%s?start=%s" % (bot, tok) if bot else "",
             "group_link": "https://t.me/%s?startgroup=%s" % (bot, tok) if bot else "",
             "chats": chats, "sender": tg_sender_mode(device_id) if device_id > 0 else "server", "board_has_sender": board_has,
@@ -1125,6 +1144,8 @@ class PanelHandler(Base):
                 return self.tg_newlink()
             if u.path == "/admin/api/telegram/sender":
                 return self.tg_set_sender()
+            if u.path == "/admin/api/telegram/district":
+                return self.tg_set_district()
             if u.path == "/admin/api/telegram/test":
                 return self.tg_test()
             if u.path == "/admin/api/schedules/add":
@@ -1297,6 +1318,34 @@ class PanelHandler(Base):
             q("INSERT INTO commands(device_id, type, args, created_at) VALUES(?,?,?,?)",
               (did, "set", json.dumps({"key": "schedule_sender", "value": mode}), now()))
         audit("panel", f"telegram sender device {did} {mode}")
+        self.send(200, tg_info(did))
+
+    def tg_set_district(self):
+        """Район для оголошень оператора: оголошення про інші райони не надсилаються."""
+        if not self.need_auth(True):
+            return
+        d = self.read_json()
+        did, val = d.get("device"), d.get("district")
+        if not isinstance(did, int) or did == 0 or not isinstance(val, str):
+            return self.send(400, {"error": "device/district"})
+        val = " ".join(val.split())
+        if not SETTINGS["outage_district"].match(val):
+            return self.send(400, {"error": "район: лише літери, до 60 символів"})
+        if not owner_exists(did):
+            return self.send(404, {"error": "не знайдено"})
+        q("INSERT INTO tg_district(device_id, district) VALUES(?,?) ON CONFLICT(device_id) DO UPDATE SET district=excluded.district", (did, val))
+        if did > 0:
+            dev = q("SELECT settings FROM devices WHERE id=?", (did,), one=True)
+            try:
+                has = "outage_district" in json.loads(dev["settings"] or "{}")
+            except ValueError:
+                has = False
+            if has:
+                q("UPDATE commands SET status='failed', result='замінено новою' WHERE device_id=? AND type='set' AND status IN ('pending','sent') AND args LIKE ?",
+                  (did, '%"key": "outage_district"%'))
+                q("INSERT INTO commands(device_id, type, args, created_at) VALUES(?,?,?,?)",
+                  (did, "set", json.dumps({"key": "outage_district", "value": val}), now()))
+        audit("panel", f"telegram district owner {did}")
         self.send(200, tg_info(did))
 
     def tg_test(self):

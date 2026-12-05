@@ -4,6 +4,7 @@
 картинки. Модуль нічого не знає про базу і мережу: на вході слоти діб, на виході тексти.
 Слоти доби: рядок із 48 символів (півгодини): "0" світло є, "1" немає за графіком, "2" можливо.
 """
+import re
 import datetime
 import zlib
 
@@ -204,6 +205,53 @@ def test_message(now, days, group, region, image_mode, cache_bust=0):
 def attention_message(text):
     t = text if len(text) <= 900 else text[:900] + "…"
     return {"img": "", "text": "⚠️ <b>Повідомлення від оператора</b>\n\n" + html_escape(t) + "\n", "sched": False}
+
+
+_WORD = re.compile(r"[A-Za-z\u0400-\u04FF]+(?:['-][A-Za-z\u0400-\u04FF]+)*")
+_CONJ = ("та", "і", "й", "або")
+
+
+def district_stems(district):
+    out = []
+    for part in re.split(r"[,;]", (district or "").lower()):
+        part = part.strip()
+        if part:
+            out.append(part[:len(part) - 3] if len(part) > 7 else part[:4])   # «білоцерківський» ловить і «білоцерківського»
+    return out
+
+
+def district_mentions(text):
+    """Райони, названі в тексті оператора («... Обухівський район», «Бучанський та Вишгородський райони»)."""
+    t = (text or "").lower()
+    w = list(_WORD.finditer(t))
+    res = []
+    for i in range(1, len(w)):
+        if not w[i].group().startswith("район"):
+            continue
+        k = i - 1
+        res.append(w[k].group())
+        while k >= 1:
+            gap = t[w[k - 1].end():w[k].start()]
+            if "," in gap:
+                res.append(w[k - 1].group())
+                k -= 1
+            elif k >= 2 and w[k - 1].group() in _CONJ:
+                res.append(w[k - 2].group())
+                k -= 2
+            else:
+                break
+    return res
+
+
+def district_match(text, district):
+    """True, якщо оголошення стосується вашого району (або район не обрано / в тексті не названо жодного)."""
+    want = district_stems(district)
+    if not want:
+        return True
+    mentions = district_mentions(text)
+    if not mentions:
+        return True
+    return any(m.startswith(s) for m in mentions for s in want)
 
 
 def attention_hash(text):

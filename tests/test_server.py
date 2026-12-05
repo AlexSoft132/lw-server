@@ -323,6 +323,18 @@ try:
     S.sched_refresh(); sent.clear(); S.tg_dispatch()
     sm = [x for x in sent if x[0] == "sendMessage"]
     check(len(sm) == 1 and "Повідомлення від оператора" in sm[0][1]["text"] and "&lt;тест&gt;" in sm[0][1]["text"], "нове оголошення оператора з екрануванням HTML")
+    # фільтр району для оголошень
+    PAN("POST", "/admin/api/telegram/district", {"device": did, "district": "Білоцерківський"}, headers=CS, jar=jar)
+    SAMPLE["attention"] = {"text": "Знеструмлено частково Обухівський район. Тут графіки не діють."}
+    S.sched_refresh(); sent.clear(); S.tg_dispatch()
+    check([x for x in sent if x[0] == "sendMessage"] == [], "оголошення про інший район не надсилається")
+    SAMPLE["attention"] = {"text": "Знеструмлено частково Білоцерківський район. Тут графіки не діють."}
+    S.sched_refresh(); sent.clear(); S.tg_dispatch()
+    check(len([x for x in sent if x[0] == "sendMessage" and "Повідомлення від оператора" in x[1]["text"]]) == 1, "оголошення про свій район надсилається")
+    r = PAN("GET", "/admin/api/telegram?device=%d" % did, jar=jar)[1]
+    check(r["district"] == "Білоцерківський", "район показується в панелі")
+    check(PAN("POST", "/admin/api/telegram/district", {"device": did, "district": "<b>"}, headers=CS, jar=jar)[0] == 400, "некоректний район відхиляється")
+    PAN("POST", "/admin/api/telegram/district", {"device": did, "district": ""}, headers=CS, jar=jar)
 finally:
     S.now = _real_now
 
