@@ -332,13 +332,40 @@ try:
     S.sched_refresh(); sent.clear(); S.tg_dispatch()
     check(len([x for x in sent if x[0] == "sendMessage" and "Повідомлення від оператора" in x[1]["text"]]) == 1, "оголошення про свій район надсилається")
     r = PAN("GET", "/admin/api/telegram?device=%d" % did, jar=jar)[1]
-    # однакове оголошення (інша хіба що дата): попереднє видаляється; інше за змістом - ні
+    # те саме оголошення з тією самою датою: попереднє видаляється; з іншою датою чи змістом - ні
     SAMPLE["attention"] = {"text": "За наказом НЕК Укренерго 05.12 діють стабілізаційні відключення."}
     S.sched_refresh(); S.tg_dispatch(); sent.clear()
     SAMPLE["attention"] = {"text": "За наказом НЕК Укренерго 06.12 діють стабілізаційні відключення."}
     S.sched_refresh(); S.tg_dispatch()
-    dl = [x for x in sent if x[0] == "deleteMessage"]
-    check(len(dl) >= 1 and len([x for x in sent if x[0] == "sendMessage" and "Повідомлення від оператора" in x[1]["text"]]) >= 1, "однакове оголошення оператора видаляє попереднє")
+    check([x for x in sent if x[0] == "deleteMessage"] == [] and len([x for x in sent if x[0] == "sendMessage" and "Повідомлення від оператора" in x[1]["text"]]) == 1, "оголошення з іншою датою попереднє не видаляє")
+    SAMPLE["attention"] = {"text": "Щось інше."}
+    S.sched_refresh(); S.tg_dispatch(); sent.clear()
+    SAMPLE["attention"] = {"text": "За наказом НЕК Укренерго 06.12 діють стабілізаційні відключення."}
+    S.sched_refresh(); S.tg_dispatch()
+    SAMPLE["attention"] = {"text": "Інше."}
+    S.sched_refresh(); S.tg_dispatch(); sent.clear()
+    SAMPLE["attention"] = {"text": "За наказом НЕК Укренерго 06.12 діють стабілізаційні відключення."}
+    S.sched_refresh(); S.tg_dispatch()
+    sent.clear()
+    SAMPLE["attention"] = {"text": "Інше."}
+    S.sched_refresh(); S.tg_dispatch()
+    SAMPLE["attention"] = {"text": "Інше."}
+    S.sched_refresh(); S.tg_dispatch()
+    sent.clear()
+    SAMPLE["attention"] = {"text": "Повтор 06.12."}
+    S.sched_refresh(); S.tg_dispatch()
+    SAMPLE["attention"] = {"text": "Проміжне."}
+    S.sched_refresh(); S.tg_dispatch()
+    SAMPLE["attention"] = {"text": "Повтор 06.12."}
+    S.sched_refresh(); sent.clear(); S.tg_dispatch()
+    check(len([x for x in sent if x[0] == "deleteMessage"]) == 0, "через інше оголошення дубль не шукається (видаляється лише безпосередньо попереднє)")
+    SAMPLE["attention"] = {"text": "Знову 07.12."}
+    S.sched_refresh(); S.tg_dispatch()
+    SAMPLE["attention"] = {"text": ""}
+    S.sched_refresh(); S.tg_dispatch()
+    SAMPLE["attention"] = {"text": "Знову  07.12."}
+    S.sched_refresh(); sent.clear(); S.tg_dispatch()
+    check(len([x for x in sent if x[0] == "deleteMessage"]) == 1 and len([x for x in sent if x[0] == "sendMessage"]) == 1, "те саме оголошення з тією самою датою видаляє попереднє")
     SAMPLE["attention"] = {"text": "Знеструмлено частково Білоцерківський район. Тут графіки не діють."}
     S.sched_refresh(); sent.clear(); S.tg_dispatch()
     check([x for x in sent if x[0] == "deleteMessage"] == [], "інше оголошення попереднє не видаляє")

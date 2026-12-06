@@ -255,8 +255,8 @@ def district_match(text, district):
 
 
 def attention_key(text):
-    """Ключ для порівняння оголошень: лише літери (без цифр, дат, пробілів і розділових знаків)."""
-    return "".join(ch for ch in (text or "").lower() if ch.isalpha())
+    """Ключ для порівняння оголошень: увесь текст разом з датами (без урахування регістру і пробілів)."""
+    return "".join((text or "").lower().split())
 
 
 def attention_hash(text):
