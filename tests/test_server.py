@@ -553,6 +553,71 @@ check(PAN("POST", "/admin/api/telegram/chat", {"device": did, "chat_id": 1, "reg
 check(PAN("POST", "/admin/api/telegram/unlink", {"device": c["owner"], "chat_id": -1008880001}, headers=CS, jar=jar)[0] == 200
       and S.q("SELECT COUNT(*) c FROM tg_link_district", one=True)["c"] == 0, "відʼєднання прибирає район чату")
 
+# --- тижневий звіт: події, план, картинка, доставка
+import calendar, schedmsg
+S.CFG["telegram_bot_token"] = "123456:" + "A" * 35
+sent_msgs = []
+S.tg_send_msg = lambda chat, m: (sent_msgs.append((chat, m)), 777)[1]
+SUN = calendar.timegm((2026, 12, 6, 21, 30, 0))                 # 23:30 за Києвом, неділя
+mon = S.week_days(SUN)[0]
+check(len(S.week_days(SUN)) == 7 and schedmsg.kyiv_midnight(mon + 3600) == mon and S.week_days(SUN)[6] == schedmsg.kyiv_midnight(SUN - 1), "тиждень: 7 київських діб від понеділка")
+S.q("DELETE FROM ratelimit")
+code, r = API("POST", "/v1/register", {"mac": "AA:BB:CC:DD:EE:31", "chip": "c3", "fw": "2026.12.15"})
+rt = r["token"]; RH = {"Authorization": "Bearer " + rt}
+rid = S.q("SELECT id FROM devices WHERE mac='AA:BB:CC:DD:EE:31'", one=True)["id"]
+T0 = S.now()
+check(API("POST", "/v1/heartbeat", {"power": True, "uptime": 50, "events": [[T0 - 600, 0], [T0 - 300, 1], ["x", 1], [T0 - 200, 5]]}, headers=RH)[0] == 200
+      and [(e["ts"], e["power"]) for e in S.q("SELECT * FROM power_events WHERE device_id=? ORDER BY ts", (rid,))] == [(T0 - 600, 0), (T0 - 300, 1)],
+      "heartbeat: події з плати записано, некоректні відкинуто")
+check(S.q("SELECT COUNT(*) c FROM hb_log WHERE device_id=?", (rid,), one=True)["c"] == 1, "журнал сеансів ведеться")
+API("POST", "/v1/heartbeat", {"power": False, "uptime": 700}, headers=RH)
+check(S.q("SELECT power FROM power_events WHERE device_id=? ORDER BY ts DESC LIMIT 1", (rid,), one=True)["power"] == 0, "стара прошивка: зміну стану між сеансами записано")
+check(API("POST", "/v1/heartbeat", {"power": False, "uptime": 800, "events": []}, headers=RH)[0] == 200
+      and S.q("SELECT COUNT(*) c FROM power_events WHERE device_id=?", (rid,), one=True)["c"] == 3, "без зміни стану нових подій немає")
+# імітуємо тиждень: події, сеанси кожні 10 хв, план
+S.q("DELETE FROM power_events WHERE device_id=?", (rid,)); S.q("DELETE FROM hb_log WHERE device_id=?", (rid,))
+D = S.week_days(SUN)
+evs = [(D[0] - 100, 1), (D[0] + 13 * 3600, 0), (D[0] + 19 * 3600, 1), (D[6] + 16 * 3600, 0), (D[6] + 20 * 3600, 1)]
+for ts, p in evs:
+    S.q("INSERT INTO power_events(device_id, ts, power) VALUES(?,?,?)", (rid, ts, p))
+for ts in range(D[0] - 600, SUN, 600):
+    S.q("INSERT INTO hb_log(device_id, ts, uptime) VALUES(?,?,?)", (rid, ts, 99999))
+S.q("UPDATE devices SET settings=?, created_at=? WHERE id=?", (json.dumps({"outage_region": "kyiv", "outage_group": "GPV3.2", "telegram_chat_id": "5"}), D[0] - 9999, rid))
+for d0 in D:
+    S.q("INSERT OR REPLACE INTO sched_snap(region, grp, day_ts, slots, seen_at) VALUES('kyiv','GPV3.2',?,?,0)", (d0, "0" * 26 + "1" * 8 + "0" * 14))
+S.q("INSERT OR REPLACE INTO tg_links(device_id, chat_id, kind, created_at) VALUES(?,?,?,?)", (rid, -100777, "supergroup", 0))
+dev = S.q("SELECT * FROM devices WHERE id=?", (rid,), one=True)
+made = S.report_make(dev, SUN)
+check(made is not None and os.path.getsize(os.path.join(S.report_dir(), made[0])) > 20000, "звіт намальовано")
+res = made[2]
+check(abs(res["tot"]["off"] - 10 * 3600) < 5 and res["outages"] == 2 and res["has_plan"], "розрахунок: 10 год без світла, 2 відключення, план враховано")
+code, png = call(18701, "GET", "/r/" + made[0])
+check(code == 200 and png[:8] == b"\x89PNG\r\n\x1a\n", "картинка віддається за секретним посиланням")
+check(call(18701, "GET", "/r/" + made[0][:-5] + "0.png")[0] == 404 and call(18701, "GET", "/r/../lw.sqlite")[0] == 404, "чужі та вигадані імена: 404")
+# розсилка о 23:30: режим «сервер»
+S.q("INSERT OR REPLACE INTO tg_sender(device_id, mode) VALUES(?,?)", (rid, "server"))
+check(S.report_tick(SUN - 60) == 0 and not [m for m in sent_msgs if m[0] == -100777], "до 23:30 нічого не надсилається")
+check(S.report_tick(SUN + 30) >= 1, "о 23:30 звіт оброблено")
+mine = [m for m in sent_msgs if m[0] == -100777]
+check(len(mine) == 1 and mine[0][1]["img"].startswith("https://api.test/r/") and "Тижневий звіт" in mine[0][1]["text"], "сервер надіслав у чат картинку з підписом")
+S.report_tick(SUN + 120)
+check(len([m for m in sent_msgs if m[0] == -100777]) == 1, "повторно той самий звіт не надсилається")
+# режим «плата»: команда report у heartbeat
+S.q("DELETE FROM reports WHERE device_id=?", (rid,))
+S.q("INSERT OR REPLACE INTO tg_sender(device_id, mode) VALUES(?,?)", (rid, "board"))
+S.report_tick(SUN + 60)
+code, hb = API("POST", "/v1/heartbeat", {"power": True, "uptime": 99999, "events": [], "settings": {"telegram_chat_id": "5"}}, headers=RH)
+rep = [c for c in hb["commands"] if c["type"] == "report"]
+check(code == 200 and len(rep) == 1 and rep[0]["key"].startswith("https://api.test/r/") and "Тижневий звіт" in rep[0]["value"], "плата отримує команду report з посиланням і підписом")
+API("POST", "/v1/ack", {"id": rep[0]["id"], "ok": True, "msg": "ok"}, headers=RH)
+S.report_tick(SUN + 180)
+check(S.q("SELECT COUNT(*) c FROM commands WHERE device_id=? AND type='report'", (rid,), one=True)["c"] == 1, "після підтвердження друга команда не створюється")
+check(S.validate_command("report", {"url": "https://evil.example/r/1-2-" + "a" * 20 + ".png", "text": "x"})[1] is not None, "команда report приймає лише наш хост")
+# плата без даних за тиждень
+S.q("DELETE FROM ratelimit")
+code, r = API("POST", "/v1/register", {"mac": "AA:BB:CC:DD:EE:32", "chip": "c3"})
+check(S.report_make(S.q("SELECT * FROM devices WHERE mac='AA:BB:CC:DD:EE:32'", one=True), SUN) is None, "плата без жодного сеансу: звіту немає")
+
 # --- забути плату
 check(PAN("POST", "/admin/api/device", {"id": did, "action": "forget"}, headers=CS, jar=jar)[0] == 200, "плату видалено")
 check(API("POST", "/v1/heartbeat", {}, headers=H)[0] == 401, "після видалення старий токен недійсний")

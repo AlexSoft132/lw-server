@@ -28,6 +28,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 import schedmsg
+import stats
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -77,7 +78,7 @@ SECRET_SETTINGS = {
     "ap_password": re.compile(r"^[\x20-\x7e]{8,63}$"),
     "ota_password": re.compile(r"^[\x20-\x7e]{4,64}$"),
 }
-COMMANDS = ("test_telegram", "test_schedule", "test_daily", "restart", "set", "update")
+COMMANDS = ("test_telegram", "test_schedule", "test_daily", "restart", "set", "update", "report")
 
 MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$")
 VER_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._-]{0,31}$")
@@ -130,6 +131,13 @@ def db():
         CREATE TABLE IF NOT EXISTS tg_state(device_id INTEGER NOT NULL, chat_id INTEGER NOT NULL, state TEXT DEFAULT '{}', PRIMARY KEY(device_id, chat_id));
         CREATE TABLE IF NOT EXISTS sched_groups(region TEXT NOT NULL, grp TEXT NOT NULL, added_at INTEGER, PRIMARY KEY(region, grp));
         CREATE TABLE IF NOT EXISTS sched_cache(region TEXT NOT NULL, grp TEXT NOT NULL, fetched_at INTEGER, days TEXT DEFAULT '[]', PRIMARY KEY(region, grp));
+        CREATE TABLE IF NOT EXISTS power_events(device_id INTEGER NOT NULL, ts INTEGER NOT NULL, power INTEGER NOT NULL, PRIMARY KEY(device_id, ts));
+        CREATE TABLE IF NOT EXISTS hb_log(device_id INTEGER NOT NULL, ts INTEGER NOT NULL, uptime INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(device_id, ts));
+        CREATE TABLE IF NOT EXISTS sched_snap(region TEXT NOT NULL, grp TEXT NOT NULL, day_ts INTEGER NOT NULL, slots TEXT NOT NULL, seen_at INTEGER,
+          PRIMARY KEY(region, grp, day_ts));
+        CREATE TABLE IF NOT EXISTS reports(device_id INTEGER NOT NULL, week_start INTEGER NOT NULL, name TEXT NOT NULL, caption TEXT DEFAULT '',
+          created_at INTEGER, sent TEXT DEFAULT '{}', PRIMARY KEY(device_id, week_start));
+        CREATE TABLE IF NOT EXISTS report_off(device_id INTEGER PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS sched_regions(region TEXT PRIMARY KEY, checked_at INTEGER, fetched_at INTEGER, ok INTEGER DEFAULT 0,
           error TEXT DEFAULT '', name TEXT DEFAULT '', attention TEXT DEFAULT '', groups TEXT DEFAULT '[]');
         """)
@@ -289,6 +297,12 @@ def validate_command(ctype, args):
         if not isinstance(val, str) or not rx.match(val):
             return None, "недопустиме значення"
         return {"key": key, "value": val}, None
+    if ctype == "report":
+        url, text = args.get("url"), args.get("text")
+        if not (isinstance(url, str) and re.fullmatch(r"https://%s/r/\d+-\d+-[0-9a-f]{20}\.png" % re.escape(CFG["api_host"]), url)
+                and isinstance(text, str) and 1 <= len(text) <= 900):
+            return None, "некоректні url/text звіту"
+        return {"url": url, "text": text}, None
     if ctype == "update":
         chip, ver = args.get("chip"), args.get("version")
         if chip not in CHIPS or not isinstance(ver, str) or not VER_RE.match(ver):
@@ -394,6 +408,9 @@ def sched_store(region, d):
             if ts.isdigit() and isinstance(day, dict) and isinstance(day.get(g), dict):
                 days.append({"ts": int(ts), "slots": sched_slots(day[g], swap)})
         days.sort(key=lambda x: x["ts"])
+        for dd in days:
+            q("INSERT INTO sched_snap(region, grp, day_ts, slots, seen_at) VALUES(?,?,?,?,?) ON CONFLICT(region, grp, day_ts) "
+              "DO UPDATE SET slots=excluded.slots, seen_at=excluded.seen_at", (region, g, dd["ts"], dd["slots"], t))
         if days:
             q("INSERT INTO sched_cache(region, grp, fetched_at, days) VALUES(?,?,?,?) "
               "ON CONFLICT(region, grp) DO UPDATE SET fetched_at=excluded.fetched_at, days=excluded.days", (region, g, t, json.dumps(days, separators=(",", ":"))))
@@ -967,6 +984,255 @@ def tg_info(device_id):
 
 
 # ----------------------------------------------------------------------------- базовий обробник
+# ----------------------------------------------------------------------------- тижневий звіт про світло
+# Плата передає події «світло зникло/з'явилось» з точним часом; сервер зберігає їх, журнал сеансів (hb_log) і знімки плану по добах.
+# У неділю о 23:30 за Києвом для кожної плати малюється картинка й надсилається в чат: сервером (режим «сервер») або командою платі.
+REPORT_AT = 23.5 * 3600          # секунд від київської півночі неділі: «станом на 23:30»
+REPORT_WINDOW = 6 * 3600         # скільки після цього моменту ще пробуємо доставити
+REPORT_BATCH = 25                # скільки плат обробляти за один прохід (раз на хвилину), щоб не створювати піка
+REPORT_KEEP_DAYS = 9
+EV_KEEP_DAYS = 45
+
+
+def record_power(dev_id, events, power, uptime, t):
+    """Зберігає журнал сеансу й події стану мережі. Нова прошивка присилає events [[ts, power], ...] з точним часом;
+    для старої стан, що змінився між сеансами, записується часом сеансу."""
+    q("INSERT OR REPLACE INTO hb_log(device_id, ts, uptime) VALUES(?,?,?)", (dev_id, t, uptime))
+    new_fw = isinstance(events, list)
+    if new_fw:
+        for e in events[:32]:
+            if (isinstance(e, list) and len(e) == 2 and isinstance(e[0], int) and not isinstance(e[0], bool)
+                    and isinstance(e[1], (int, bool)) and int(e[1]) in (0, 1) and t - 9 * 86400 <= e[0] <= t + 120):
+                q("INSERT OR IGNORE INTO power_events(device_id, ts, power) VALUES(?,?,?)", (dev_id, e[0], int(e[1])))
+    if power is None:
+        return
+    last = q("SELECT ts, power FROM power_events WHERE device_id=? ORDER BY ts DESC LIMIT 1", (dev_id,), one=True)
+    if last is None or last["power"] != power:
+        ts = t
+        if new_fw and last is not None and 0 < uptime < t - last["ts"]:
+            ts = max(last["ts"] + 1, t - uptime)             # плата завантажилась уже зі зміненим станом: рахуємо від старту
+        q("INSERT OR IGNORE INTO power_events(device_id, ts, power) VALUES(?,?,?)", (dev_id, ts, power))
+    if t % 10 < 2:                                           # зрідка підчищаємо старе
+        q("DELETE FROM hb_log WHERE device_id=? AND ts<?", (dev_id, t - REPORT_KEEP_DAYS * 86400))
+        q("DELETE FROM power_events WHERE device_id=? AND ts<?", (dev_id, t - EV_KEEP_DAYS * 86400))
+
+
+def report_dir():
+    return os.path.join(CFG["data_dir"], "reports")
+
+
+def report_secret():
+    v = kv_get("report_secret")
+    if not v:
+        v = secrets.token_hex(16)
+        kv_set("report_secret", v)
+    return v
+
+
+def report_name(dev_id, week_start):
+    h = hmac.new(report_secret().encode(), ("%d:%d" % (dev_id, week_start)).encode(), hashlib.sha256).hexdigest()[:20]
+    return "%d-%d-%s.png" % (dev_id, week_start, h)
+
+
+def report_url(name):
+    return "https://%s/r/%s" % (CFG["api_host"], name)
+
+
+def week_days(end):
+    """Початки київських діб від понеділка тижня, якому належить момент end - 1."""
+    import datetime
+    mid = schedmsg.kyiv_midnight(end - 1)
+    wd = datetime.datetime.utcfromtimestamp(mid + schedmsg.kyiv_offset(mid) + 3600).weekday()
+    return [schedmsg.kyiv_midnight(mid - (wd - k) * 86400 + 12 * 3600) for k in range(7)]
+
+
+def report_plans(settings, days):
+    region, group = settings.get("outage_region"), settings.get("outage_group")
+    if not (isinstance(region, str) and isinstance(group, str) and region != "off"):
+        return {}
+    out = {}
+    for d0 in days:
+        r = q("SELECT slots FROM sched_snap WHERE region=? AND grp=? AND day_ts BETWEEN ? AND ? ORDER BY ABS(day_ts-?) LIMIT 1",
+              (region, group, d0 - 6 * 3600, d0 + 6 * 3600, d0), one=True)
+        out[d0] = r["slots"] if r else None
+    return out
+
+
+def report_build(dev, end):
+    """Розрахунок за тиждень, що закінчується в end. Повертає словник stats.build_week."""
+    days = week_days(end)
+    t0 = days[0]
+    ev = [(r["ts"], r["power"]) for r in q("SELECT ts, power FROM power_events WHERE device_id=? AND ts>? AND ts<=? ORDER BY ts", (dev["id"], t0, end))]
+    prev = q("SELECT ts, power FROM power_events WHERE device_id=? AND ts<=? ORDER BY ts DESC LIMIT 1", (dev["id"], t0), one=True)
+    if prev:
+        ev.insert(0, (prev["ts"], prev["power"]))
+    hbs = [(r["ts"], r["uptime"]) for r in q("SELECT ts, uptime FROM hb_log WHERE device_id=? AND ts>=? AND ts<=? ORDER BY ts", (dev["id"], t0 - 86400, end))]
+    first = q("SELECT MIN(ts) AS m FROM hb_log WHERE device_id=?", (dev["id"],), one=True)
+    first_seen = (first["m"] if first and first["m"] else end) 
+    try:
+        settings = json.loads(dev["settings"] or "{}")
+    except ValueError:
+        settings = {}
+    return stats.build_week(ev, hbs, first_seen, report_plans(settings, days), days, end)
+
+
+def report_make(dev, end, name=None):
+    """Малює картинку; повертає (ім'я файла, підпис, результат) або None, якщо даних немає."""
+    r = report_build(dev, end)
+    if r["tot"]["on"] + r["tot"]["off"] <= 0:
+        return None
+    name = name or report_name(dev["id"], r["start"])
+    os.makedirs(report_dir(), exist_ok=True)
+    stats.render(r, os.path.join(report_dir(), name), schedmsg.kyiv_offset, (dev["name"] or "").strip()[:40])
+    return name, stats.caption(r, schedmsg.kyiv_offset), r
+
+
+def report_targets(dev):
+    """Куди слати: ('server', [chat_id...]) або ('board', [])."""
+    try:
+        settings = json.loads(dev["settings"] or "{}")
+    except ValueError:
+        settings = {}
+    if tg_sender_mode(dev["id"]) == "server":
+        if not CFG.get("telegram_bot_token"):
+            return "server", []
+        return "server", [l["chat_id"] for l in q("SELECT chat_id FROM tg_links WHERE device_id=?", (dev["id"],))]
+    if settings.get("telegram_chat_id") or settings.get("telegram_group_id"):
+        return "board", [1]
+    return "board", []
+
+
+def report_deliver(dev, name, caption, sent):
+    """Доставка одного звіту. sent - словник уже виконаного (змінюється). Повертає True, якщо все доставлено."""
+    mode, chats = report_targets(dev)
+    if not chats:
+        return True
+    url = report_url(name)
+    if mode == "server":
+        ok = True
+        for c in chats:
+            if str(c) in sent:
+                continue
+            try:
+                with TG_LOCK:
+                    sent[str(c)] = tg_send_msg(c, {"img": url, "text": caption}) or 1
+            except TgError as e:
+                if e.code in (400, 403):                      # чат недоступний: повторами не виправити
+                    sent[str(c)] = 0
+                else:
+                    ok = False
+        return ok
+    cid = sent.get("cmd")
+    if cid:
+        c = q("SELECT status FROM commands WHERE id=?", (cid,), one=True)
+        if c and c["status"] == "done":
+            return True
+        if c and c["status"] in ("pending", "sent"):
+            return False
+        if sent.get("tries", 0) >= 3:
+            return True
+    with DB_LOCK:
+        cur = db().execute("INSERT INTO commands(device_id, type, args, created_at) VALUES(?,?,?,?)",
+                           (dev["id"], "report", json.dumps({"url": url, "text": caption}), now()))
+        sent["cmd"] = cur.lastrowid
+    sent["tries"] = sent.get("tries", 0) + 1
+    return False
+
+
+def report_tick(t=None):
+    """Раз на хвилину: у неділю після 23:30 за Києвом готує й доставляє звіти. Повертає кількість оброблених плат."""
+    t = t or now()
+    mid = schedmsg.kyiv_midnight(t)
+    for back in (0, 1):                                      # після півночі ще дороблюємо звіти минулої неділі
+        day0 = schedmsg.kyiv_midnight(mid - back * 86400 + 12 * 3600)
+        end = day0 + int(REPORT_AT)
+        if week_days(end)[6] != day0 or not end <= t < end + REPORT_WINDOW:
+            continue
+        done = 0
+        for dev in q("SELECT * FROM devices ORDER BY id"):
+            if done >= REPORT_BATCH:
+                break
+            if q("SELECT 1 FROM report_off WHERE device_id=?", (dev["id"],), one=True):
+                continue
+            ws = week_days(end)[0]
+            row = q("SELECT * FROM reports WHERE device_id=? AND week_start=?", (dev["id"], ws), one=True)
+            sent = json.loads(row["sent"]) if row else {}
+            if row and sent.get("done"):
+                continue
+            try:
+                if row:
+                    name, cap = row["name"], row["caption"]
+                else:
+                    made = report_make(dev, end)
+                    if made is None:
+                        q("INSERT OR IGNORE INTO reports(device_id, week_start, name, caption, created_at, sent) VALUES(?,?,?,?,?,?)",
+                          (dev["id"], ws, "", "", t, json.dumps({"done": 1, "skip": "немає даних"})))
+                        continue
+                    name, cap = made[0], made[1]
+                    q("INSERT OR REPLACE INTO reports(device_id, week_start, name, caption, created_at, sent) VALUES(?,?,?,?,?,?)",
+                      (dev["id"], ws, name, cap, t, "{}"))
+                done += 1
+                if report_deliver(dev, name, cap, sent):
+                    sent["done"] = 1
+                q("UPDATE reports SET sent=? WHERE device_id=? AND week_start=?", (json.dumps(sent), dev["id"], ws))
+            except Exception as e:
+                sys.stderr.write("report_tick: %s\n" % e.__class__.__name__)
+        return done
+    return 0
+
+
+def report_gc():
+    d = report_dir()
+    if not os.path.isdir(d):
+        return
+    old = now() - REPORT_KEEP_DAYS * 86400
+    for f in os.listdir(d):
+        fp = os.path.join(d, f)
+        try:
+            if os.path.getmtime(fp) < old:
+                os.unlink(fp)
+        except OSError:
+            pass
+    q("DELETE FROM sched_snap WHERE day_ts<?", (old - 14 * 86400,))
+    q("DELETE FROM reports WHERE created_at<?", (old,))
+
+
+def report_loop():
+    time.sleep(40)
+    n = 0
+    while True:
+        try:
+            report_tick()
+            n += 1
+            if n % 360 == 1:
+                report_gc()
+        except Exception as e:
+            sys.stderr.write("report_loop: %s\n" % e.__class__.__name__)
+        time.sleep(60)
+
+
+def cmd_report():
+    """server.py report DEVICE_ID [send]: звіт за поточний тиждень до цього моменту; з «send» - ще й надсилає в чат (пробна розсилка)."""
+    db()
+    if len(sys.argv) < 3 or not sys.argv[2].isdigit():
+        sys.exit("server.py report DEVICE_ID [send]")
+    dev = q("SELECT * FROM devices WHERE id=?", (int(sys.argv[2]),), one=True)
+    if not dev:
+        sys.exit("такої плати немає")
+    t = now()
+    made = report_make(dev, t)
+    if made is None:
+        sys.exit("за цей тиждень даних від плати ще немає")
+    name, cap, r = made
+    print("PNG:", os.path.join(report_dir(), name))
+    print(cap)
+    if len(sys.argv) > 3 and sys.argv[3] == "send":
+        sent = {}
+        ok = report_deliver(dev, name, cap, sent)
+        print("доставка:", "готово" if ok else "у черзі", sent)
+
+
+
 class Base(BaseHTTPRequestHandler):
     server_version = "lw-server"
     sys_version = ""
@@ -1035,6 +1301,14 @@ class ApiHandler(Base):
             with open(p, "rb") as f:
                 data = f.read()
             return self.send(200, data, "application/octet-stream")
+        m = re.fullmatch(r"/r/(\d+-\d+-[0-9a-f]{20}\.png)", path)
+        if m:
+            fp = os.path.join(report_dir(), m.group(1))
+            if not os.path.isfile(fp):
+                return self.send(404, {"error": "not found"})
+            with open(fp, "rb") as f:
+                data = f.read()
+            return self.send(200, data, "image/png")
         if path == "/v1/ping":
             return self.send(200, {"ok": True, "time": now()})
         self.send(404, {"error": "not found"})
@@ -1092,6 +1366,10 @@ class ApiHandler(Base):
         q("UPDATE devices SET last_seen=?, last_ip=?, fw=?, power=?, uptime=?, rssi=?, heap=?, settings=? WHERE id=?",
           (now(), client_ip(self), str(d.get("fw", dev["fw"]))[:40], power, num("uptime", 0, 10 ** 10),
            num("rssi", -150, 0), num("heap", 0, 10 ** 8), json.dumps(settings), dev["id"]))
+        try:
+            record_power(dev["id"], d.get("events"), power, num("uptime", 0, 10 ** 10) or 0, now())
+        except Exception as e:
+            sys.stderr.write("record_power: %s\n" % e.__class__.__name__)
         cmds = []
         for r in q("SELECT * FROM commands WHERE device_id=? AND status IN ('pending','sent') ORDER BY id LIMIT 5", (dev["id"],)):
             if r["attempts"] >= 3:
@@ -1102,6 +1380,8 @@ class ApiHandler(Base):
             item = {"id": r["id"], "type": r["type"]}
             if r["type"] == "set":
                 item.update(key=args["key"], value=args["value"])
+            elif r["type"] == "report":
+                item.update(key=args["url"], value=args["text"])
             elif r["type"] == "update":
                 item.update(version=args["version"], md5=args["md5"],
                             url=f"https://{CFG['api_host']}/fw/{args['chip']}/{args['version']}.bin")
@@ -1336,6 +1616,8 @@ class PanelHandler(Base):
             q("DELETE FROM tg_sender WHERE device_id=?", (did,))
             q("DELETE FROM tg_state WHERE device_id=?", (did,))
             q("DELETE FROM tg_links WHERE device_id=?", (did,))
+            for tb in ("power_events", "hb_log", "reports", "report_off"):
+                q("DELETE FROM %s WHERE device_id=?" % tb, (did,))
             q("DELETE FROM devices WHERE id=?", (did,))
             audit("panel", f"forget device {did}")
         else:
@@ -1677,6 +1959,7 @@ def cmd_run():
     threading.Thread(target=sched_loop, daemon=True).start()
     threading.Thread(target=tg_loop, daemon=True).start()
     threading.Thread(target=tg_remind_loop, daemon=True).start()
+    threading.Thread(target=report_loop, daemon=True).start()
     print(f"API  http://{CFG['bind']}:{CFG['api_port']}  ({CFG['api_host']})", flush=True)
     print(f"Панель http://{CFG['bind']}:{CFG['panel_port']}  ({CFG['panel_host']})", flush=True)
     try:
@@ -1689,4 +1972,4 @@ def cmd_run():
 
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
-    {"run": cmd_run, "set-admin": cmd_set_admin, "show-totp": cmd_show_totp}.get(cmd, lambda: sys.exit(__doc__))()
+    {"run": cmd_run, "set-admin": cmd_set_admin, "show-totp": cmd_show_totp, "report": cmd_report}.get(cmd, lambda: sys.exit(__doc__))()
