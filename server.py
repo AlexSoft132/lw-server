@@ -992,6 +992,7 @@ REPORT_AT = 23.5 * 3600          # секунд від київської пів
 REPORT_WINDOW = 6 * 3600         # скільки після цього моменту ще пробуємо доставити
 REPORT_BATCH = 25                # скільки плат обробляти за один прохід (раз на хвилину), щоб не створювати піка
 REPORT_KEEP_DAYS = 9
+REPORT_MIN_KNOWN = 24 * 3600       # менше доби відомих даних за тиждень (плату щойно підключили): звіт не надсилаємо
 EV_KEEP_DAYS = 45
 
 
@@ -1077,10 +1078,10 @@ def report_build(dev, end):
     return stats.build_week(ev, hbs, first_seen, report_plans(settings, days), days, end)
 
 
-def report_make(dev, end, name=None):
+def report_make(dev, end, name=None, min_known=REPORT_MIN_KNOWN):
     """Малює картинку; повертає (ім'я файла, підпис, результат) або None, якщо даних немає."""
     r = report_build(dev, end)
-    if r["tot"]["on"] + r["tot"]["off"] <= 0:
+    if r["tot"]["on"] + r["tot"]["off"] <= max(0, min_known - 1):
         return None
     name = name or report_name(dev["id"], r["start"])
     os.makedirs(report_dir(), exist_ok=True)
@@ -1242,7 +1243,7 @@ def cmd_report():
     if not dev:
         sys.exit("такої плати немає")
     t = now()
-    made = report_make(dev, t)
+    made = report_make(dev, t, min_known=1)
     if made is None:
         sys.exit("за цей тиждень даних від плати ще немає")
     name, cap, r = made

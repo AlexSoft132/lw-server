@@ -613,6 +613,16 @@ API("POST", "/v1/ack", {"id": rep[0]["id"], "ok": True, "msg": "ok"}, headers=RH
 S.report_tick(SUN + 180)
 check(S.q("SELECT COUNT(*) c FROM commands WHERE device_id=? AND type='report'", (rid,), one=True)["c"] == 1, "після підтвердження друга команда не створюється")
 check(S.validate_command("report", {"url": "https://evil.example/r/1-2-" + "a" * 20 + ".png", "text": "x"})[1] is not None, "команда report приймає лише наш хост")
+# --- щойно підключена плата: даних менше доби - звіт не робимо
+S.q("DELETE FROM power_events WHERE device_id=?", (rid,)); S.q("DELETE FROM hb_log WHERE device_id=?", (rid,))
+for ts in range(SUN - 3600, SUN, 600):
+    S.q("INSERT INTO hb_log(device_id, ts, uptime) VALUES(?,?,?)", (rid, ts, 99999))
+S.q("INSERT INTO power_events(device_id, ts, power) VALUES(?,?,1)", (rid, SUN - 4000))
+check(S.report_make(dev, SUN) is None and S.report_make(dev, SUN, min_known=1) is not None, "менше доби даних: звіт не надсилається (пробний режим дозволений)")
+for ts in range(D[0] - 600, SUN, 600):
+    S.q("INSERT OR IGNORE INTO hb_log(device_id, ts, uptime) VALUES(?,?,?)", (rid, ts, 99999))
+for ts, p in evs:
+    S.q("INSERT OR IGNORE INTO power_events(device_id, ts, power) VALUES(?,?,?)", (rid, ts, p))
 # --- вмикання/вимикання звіту з панелі
 S.q("DELETE FROM reports WHERE device_id=?", (rid,)); S.q("INSERT OR REPLACE INTO tg_sender(device_id, mode) VALUES(?,?)", (rid, "server"))
 n0 = len([m for m in sent_msgs if m[0] == -100777])
