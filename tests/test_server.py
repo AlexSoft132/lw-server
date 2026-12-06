@@ -225,6 +225,9 @@ code, r = PAN("GET", "/admin/api/telegram?device=%d" % did, jar=jar)
 tgt = r["private_link"].split("start=")[1] if code == 200 else ""
 check(code == 200 and r["private_link"].startswith("https://t.me/TestBot?start=") and r["group_link"].startswith("https://t.me/TestBot?startgroup=" + tgt) and r["chats"] == [], "є посилання для особистого чату й групи")
 check(PAN("GET", "/admin/api/telegram?device=%d" % did, jar=jar)[1]["private_link"].endswith(tgt), "посилання стале між запитами")
+S.CFG["telegram_bot_token"] = "123456:TESTTOKEN"
+code, hb = API("POST", "/v1/heartbeat", {"fw": "1.1"}, headers=H)
+check(code == 200 and hb.get("tg_private") == r["private_link"] and hb.get("tg_group") == r["group_link"], "heartbeat віддає платі її посилання Telegram")
 S.tg_handle({"chat": {"id": 555000111, "type": "private", "first_name": "Іван"}, "text": "/start " + tgt})
 r = PAN("GET", "/admin/api/telegram?device=%d" % did, jar=jar)[1]
 check(len(r["chats"]) == 1 and r["chats"][0]["chat_id"] == 555000111 and r["chats"][0]["kind"] == "private", "/start з токеном привʼязує особистий чат")

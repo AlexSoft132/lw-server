@@ -1107,7 +1107,13 @@ class ApiHandler(Base):
                             url=f"https://{CFG['api_host']}/fw/{args['chip']}/{args['version']}.bin")
             cmds.append(item)
             q("UPDATE commands SET status='sent', attempts=attempts+1, sent_at=? WHERE id=?", (now(), r["id"]))
-        self.send(200, {"interval": CFG["heartbeat_interval"], "time": now(), "commands": cmds})
+        resp = {"interval": CFG["heartbeat_interval"], "time": now(), "commands": cmds}
+        bot = TG_STATE["username"]
+        if bot and CFG.get("telegram_bot_token"):          # плата показує власні посилання для підключення чату до спільного бота
+            tok = tg_token_for(dev["id"])
+            resp["tg_private"] = "https://t.me/%s?start=%s" % (bot, tok)
+            resp["tg_group"] = "https://t.me/%s?startgroup=%s" % (bot, tok)
+        self.send(200, resp)
 
     def ack(self):
         dev = self.device_auth()
