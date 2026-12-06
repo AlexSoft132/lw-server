@@ -332,6 +332,18 @@ try:
     S.sched_refresh(); sent.clear(); S.tg_dispatch()
     check(len([x for x in sent if x[0] == "sendMessage" and "Повідомлення від оператора" in x[1]["text"]]) == 1, "оголошення про свій район надсилається")
     r = PAN("GET", "/admin/api/telegram?device=%d" % did, jar=jar)[1]
+    # однакове оголошення (інша хіба що дата): попереднє видаляється; інше за змістом - ні
+    SAMPLE["attention"] = {"text": "За наказом НЕК Укренерго 05.12 діють стабілізаційні відключення."}
+    S.sched_refresh(); S.tg_dispatch(); sent.clear()
+    SAMPLE["attention"] = {"text": "За наказом НЕК Укренерго 06.12 діють стабілізаційні відключення."}
+    S.sched_refresh(); S.tg_dispatch()
+    dl = [x for x in sent if x[0] == "deleteMessage"]
+    check(len(dl) >= 1 and len([x for x in sent if x[0] == "sendMessage" and "Повідомлення від оператора" in x[1]["text"]]) >= 1, "однакове оголошення оператора видаляє попереднє")
+    SAMPLE["attention"] = {"text": "Знеструмлено частково Білоцерківський район. Тут графіки не діють."}
+    S.sched_refresh(); sent.clear(); S.tg_dispatch()
+    check([x for x in sent if x[0] == "deleteMessage"] == [], "інше оголошення попереднє не видаляє")
+    SAMPLE["attention"] = {"text": "Знеструмлено частково Білоцерківський район. Тут графіки не діють."}
+    r = PAN("GET", "/admin/api/telegram?device=%d" % did, jar=jar)[1]
     check(r["district"] == "Білоцерківський", "район показується в панелі")
     check(PAN("POST", "/admin/api/telegram/district", {"device": did, "district": "<b>"}, headers=CS, jar=jar)[0] == 400, "некоректний район відхиляється")
     PAN("POST", "/admin/api/telegram/district", {"device": did, "district": ""}, headers=CS, jar=jar)

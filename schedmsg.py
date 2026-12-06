@@ -254,6 +254,11 @@ def district_match(text, district):
     return any(m.startswith(s) for m in mentions for s in want)
 
 
+def attention_key(text):
+    """Ключ для порівняння оголошень: лише літери (без цифр, дат, пробілів і розділових знаків)."""
+    return "".join(ch for ch in (text or "").lower() if ch.isalpha())
+
+
 def attention_hash(text):
     return "2" if not text else "%08x" % (zlib.crc32(text.encode()) | 0x10)
 

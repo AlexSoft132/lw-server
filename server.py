@@ -739,6 +739,15 @@ def tg_dispatch_link(chat_id, state, days, fetched_at, region, group, cfgs, att_
         state.pop("last_error", None)
         if kind == "change":
             state["last_change_at"] = t
+        if kind == "att" and new_id:                      # таке саме оголошення оператора (інша хіба що дата): попереднє видаляємо
+            key = schedmsg.attention_key(att_text)
+            old = state.get("att_mid")
+            if old and old != new_id and state.get("att_key") == key:
+                try:
+                    tg_call("deleteMessage", {"chat_id": chat_id, "message_id": old})
+                except TgError:
+                    pass
+            state["att_mid"], state["att_key"] = new_id, key
         if m["sched"] and new_id:                         # режим заміни: попереднє повідомлення за ту саму добу видаляємо
             old = state.get("mid")
             if old and old != new_id and state.get("mid_day") == mid:
