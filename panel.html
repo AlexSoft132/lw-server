@@ -531,6 +531,13 @@ th{color:var(--mut);font-weight:600;font-size:12px}.tw{overflow-x:auto}
     box.appendChild(el('div', j.sender === 'server'
       ? (j.board_has_sender ? 'Плата не надсилає графіки сама (щоб не було дублів). Нагадування про відключення лишаються на платі.' : 'Увага: ця плата ще на старій прошивці й може надсилати графіки теж. Оновіть прошивку, щоб не було дублів.')
       : 'Графіки надсилає сама плата зі своїм токеном. Сервер у цей чат нічого не пише.', 'note'));
+    box.appendChild(el('h3', 'Тижневий звіт про світло'));
+    var rsel = el('select'); [['on', 'Надсилати щонеділі о 23:30'], ['off', 'Не надсилати']].forEach(function (o) { var op = el('option', o[1]); op.value = o[0]; if (o[0] === j.weekly_report) op.selected = true; rsel.appendChild(op); });
+    rsel.onchange = function () {
+      api('POST', '/admin/api/telegram/report', { device: tgDev.id, value: rsel.value }).then(function (x) { msg('tgmsg', x.weekly_report === 'on' ? 'Тижневий звіт увімкнено' : 'Тижневий звіт вимкнено'); renderTg(x); }).catch(function (e) { msg('tgmsg', e.message, true); loadTg(); });
+    };
+    box.appendChild(rsel);
+    box.appendChild(el('div', 'Картинка за тиждень (світло було / не було, збіг із розкладом). ' + (j.board_has_report ? 'Налаштування однакове на платі й на сервері.' : 'Плата ще на старій прошивці: налаштування діє на сервері, а в режимі «Плата» звіт не надійде, поки її не оновлено.'), 'note'));
   }
   $('tgnew').onclick = function () { if (!tgDev || !confirm('Створити нове посилання? Старе перестане працювати (вже підключені чати лишаться).')) return; api('POST', '/admin/api/telegram/newlink', { device: tgDev.id }).then(renderTg).catch(function (e) { msg('tgmsg', e.message, true); }); };
   $('tgclose').onclick = function () { $('tgm').hidden = true; if (tab === 'tg') loadTgList(); };

@@ -62,6 +62,7 @@ SETTINGS = {
     "daily_image": re.compile(r"^(days|weekly|none)$"),
     "schedule_messages": re.compile(r"^(replace|all)$"),
     "schedule_sender": re.compile(r"^(board|server)$"),
+    "weekly_report": re.compile(r"^(on|off)$"),
     "outage_district": re.compile(r"^[A-Za-z\u0400-\u04FF ,;'-]{0,60}$"),
     "outage_region": re.compile(r"^(?:(?:oe|vn)/[A-Za-z0-9_-]{3,50}|[a-z0-9-]{2,40})$"),
     "outage_group": re.compile(r"^GPV\d{1,2}\.\d$"),
@@ -980,10 +981,10 @@ def tg_info(device_id):
             "private_link": "https://t.me/%s?start=%s" % (bot, tok) if bot else "",
             "group_link": "https://t.me/%s?startgroup=%s" % (bot, tok) if bot else "",
             "chats": chats, "sender": tg_sender_mode(device_id) if device_id > 0 else "server", "board_has_sender": board_has,
+            "weekly_report": report_pref(device_id, bcfg) if device_id > 0 else "off", "board_has_report": "weekly_report" in bcfg,
             "is_group": device_id < 0, "label": owner_label(device_id)}
 
 
-# ----------------------------------------------------------------------------- базовий обробник
 # ----------------------------------------------------------------------------- тижневий звіт про світло
 # Плата передає події «світло зникло/з'явилось» з точним часом; сервер зберігає їх, журнал сеансів (hb_log) і знімки плану по добах.
 # У неділю о 23:30 за Києвом для кожної плати малюється картинка й надсилається в чат: сервером (режим «сервер») або командою платі.
@@ -1087,6 +1088,23 @@ def report_make(dev, end, name=None):
     return name, stats.caption(r, schedmsg.kyiv_offset), r
 
 
+def report_pref(dev_id, settings):
+    """Чи надсилати тижневий звіт цій платі: 'on' або 'off'. Пріоритет: ще не виконана зміна з панелі, значення з плати (нова прошивка), позначка на сервері."""
+    c = q("SELECT args FROM commands WHERE device_id=? AND type='set' AND status IN ('pending','sent') AND args LIKE ? ORDER BY id DESC LIMIT 1",
+          (dev_id, '%"key": "weekly_report"%'), one=True)
+    if c:
+        try:
+            v = json.loads(c["args"]).get("value")
+            if v in ("on", "off"):
+                return v
+        except ValueError:
+            pass
+    v = settings.get("weekly_report")
+    if v in ("on", "off"):
+        return v
+    return "off" if q("SELECT 1 FROM report_off WHERE device_id=?", (dev_id,), one=True) else "on"
+
+
 def report_targets(dev):
     """Куди слати: ('server', [chat_id...]) або ('board', [])."""
     try:
@@ -1152,7 +1170,11 @@ def report_tick(t=None):
         for dev in q("SELECT * FROM devices ORDER BY id"):
             if done >= REPORT_BATCH:
                 break
-            if q("SELECT 1 FROM report_off WHERE device_id=?", (dev["id"],), one=True):
+            try:
+                dset = json.loads(dev["settings"] or "{}")
+            except ValueError:
+                dset = {}
+            if report_pref(dev["id"], dset) == "off":
                 continue
             ws = week_days(end)[0]
             row = q("SELECT * FROM reports WHERE device_id=? AND week_start=?", (dev["id"], ws), one=True)
@@ -1233,6 +1255,7 @@ def cmd_report():
 
 
 
+# ----------------------------------------------------------------------------- базовий обробник
 class Base(BaseHTTPRequestHandler):
     server_version = "lw-server"
     sys_version = ""
@@ -1526,6 +1549,8 @@ class PanelHandler(Base):
                 return self.tg_newlink()
             if u.path == "/admin/api/telegram/sender":
                 return self.tg_set_sender()
+            if u.path == "/admin/api/telegram/report":
+                return self.tg_set_report()
             if u.path == "/admin/api/telegram/chat":
                 return self.tg_set_chat()
             if u.path == "/admin/api/telegram/subscription":
@@ -1707,6 +1732,33 @@ class PanelHandler(Base):
             q("INSERT INTO commands(device_id, type, args, created_at) VALUES(?,?,?,?)",
               (did, "set", json.dumps({"key": "schedule_sender", "value": mode}), now()))
         audit("panel", f"telegram sender device {did} {mode}")
+        self.send(200, tg_info(did))
+
+    def tg_set_report(self):
+        """Тижневий звіт про світло: надсилати чи ні. Нова прошивка отримує команду (і плата, і сервер знають однаково), для старої діє позначка на сервері."""
+        if not self.need_auth(True):
+            return
+        d = self.read_json()
+        did, val = d.get("device"), d.get("value")
+        if not isinstance(did, int) or did <= 0 or val not in ("on", "off"):
+            return self.send(400, {"error": "device/value"})
+        dev = q("SELECT settings FROM devices WHERE id=?", (did,), one=True)
+        if not dev:
+            return self.send(404, {"error": "плату не знайдено"})
+        if val == "off":
+            q("INSERT OR IGNORE INTO report_off(device_id) VALUES(?)", (did,))
+        else:
+            q("DELETE FROM report_off WHERE device_id=?", (did,))
+        try:
+            has = "weekly_report" in json.loads(dev["settings"] or "{}")
+        except ValueError:
+            has = False
+        if has:
+            q("UPDATE commands SET status='failed', result='замінено новою' WHERE device_id=? AND type='set' AND status IN ('pending','sent') AND args LIKE ?",
+              (did, '%"key": "weekly_report"%'))
+            q("INSERT INTO commands(device_id, type, args, created_at) VALUES(?,?,?,?)",
+              (did, "set", json.dumps({"key": "weekly_report", "value": val}), now()))
+        audit("panel", f"weekly report device {did} {val}")
         self.send(200, tg_info(did))
 
     def tg_set_district(self):
