@@ -63,6 +63,7 @@ SETTINGS = {
     "schedule_messages": re.compile(r"^(replace|all)$"),
     "schedule_sender": re.compile(r"^(board|server)$"),
     "weekly_report": re.compile(r"^(on|off)$"),
+    "wifi_power": re.compile(r"^(8\.5|11|13|15|17|18\.5|20)$"),
     "outage_district": re.compile(r"^[A-Za-z\u0400-\u04FF ,;'-]{0,60}$"),
     "outage_region": re.compile(r"^(?:(?:oe|vn)/[A-Za-z0-9_-]{3,50}|[a-z0-9-]{2,40})$"),
     "outage_group": re.compile(r"^GPV\d{1,2}\.\d$"),
